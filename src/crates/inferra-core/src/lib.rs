@@ -1047,27 +1047,27 @@ fn build_workspace_setup_guide(
                     ),
                 })
                 .collect();
-            actions.push(workspace_setup_action(
-                "add-workspace-roots",
-                "Add discovered code roots",
-                "Start with one of the suggested roots so the workspace scanner can resolve real projects immediately.",
-                Some("/settings"),
-                None,
+            actions.push(workspace_setup_action(WorkspaceSetupActionSpec {
+                id: "add-workspace-roots",
+                title: "Add discovered code roots",
+                detail: "Start with one of the suggested roots so the workspace scanner can resolve real projects immediately.",
+                href: Some("/settings"),
+                command: None,
                 config,
-                None,
-                None,
-            ));
+                manifest_path: None,
+                manifest_snippet: None,
+            }));
         } else {
-            actions.push(workspace_setup_action(
-                "set-workspace-roots",
-                "Set workspace roots manually",
-                "Add a concrete code directory under `workspace.roots` or `workspace.home_roots`, then rerun the workspace scan.",
-                Some("/settings"),
-                None,
-                Vec::new(),
-                None,
-                None,
-            ));
+            actions.push(workspace_setup_action(WorkspaceSetupActionSpec {
+                id: "set-workspace-roots",
+                title: "Set workspace roots manually",
+                detail: "Add a concrete code directory under `workspace.roots` or `workspace.home_roots`, then rerun the workspace scan.",
+                href: Some("/settings"),
+                command: None,
+                config: Vec::new(),
+                manifest_path: None,
+                manifest_snippet: None,
+            }));
         }
     }
 
@@ -1079,16 +1079,16 @@ fn build_workspace_setup_guide(
             "Projects exist, but no workspace apps are attached",
             "Inferra can see project folders, but it has not connected them to any running processes or synthesized app registrations yet.",
         ));
-        actions.push(workspace_setup_action(
-            "rescan-runtime",
-            "Start an app and rescan",
-            "Running one app from a discovered project gives Inferra endpoints, process ownership, and app-specific drilldowns.",
-            Some("/workspace"),
-            Some("inferra workspace map".into()),
-            Vec::new(),
-            None,
-            None,
-        ));
+        actions.push(workspace_setup_action(WorkspaceSetupActionSpec {
+            id: "rescan-runtime",
+            title: "Start an app and rescan",
+            detail: "Running one app from a discovered project gives Inferra endpoints, process ownership, and app-specific drilldowns.",
+            href: Some("/workspace"),
+            command: Some("inferra workspace map".into()),
+            config: Vec::new(),
+            manifest_path: None,
+            manifest_snippet: None,
+        }));
     }
 
     if !runtime_apps.is_empty() && apps_with_manifests == 0 {
@@ -1103,16 +1103,16 @@ fn build_workspace_setup_guide(
             .iter()
             .find(|app| workspace_app_manifest_snippet(app).is_some())
         {
-            actions.push(workspace_setup_action(
-                "register-app-metadata",
-                "Register one app manifest",
-                "Create one `.inferra/app.toml` from the detected signals first; it will stabilize app URLs, logs, and future ownership mapping.",
-                Some("/workspace"),
-                None,
-                Vec::new(),
-                workspace_app_manifest_path(app),
-                workspace_app_manifest_snippet(app),
-            ));
+            actions.push(workspace_setup_action(WorkspaceSetupActionSpec {
+                id: "register-app-metadata",
+                title: "Register one app manifest",
+                detail: "Create one `.inferra/app.toml` from the detected signals first; it will stabilize app URLs, logs, and future ownership mapping.",
+                href: Some("/workspace"),
+                command: None,
+                config: Vec::new(),
+                manifest_path: workspace_app_manifest_path(app),
+                manifest_snippet: workspace_app_manifest_snippet(app),
+            }));
         }
     }
 
@@ -1142,16 +1142,16 @@ fn build_workspace_setup_guide(
             "Observed services are not mapped back to projects yet",
             "Inferra is receiving runtime evidence, but service ownership is still missing, which weakens incident routing and graph context.",
         ));
-        actions.push(workspace_setup_action(
-            "map-services",
-            "Map observed services",
-            "After at least one project is detected, connect noisy or critical service ids to their real project paths.",
-            Some("/systems"),
-            Some("inferra workspace services".into()),
-            Vec::new(),
-            None,
-            None,
-        ));
+        actions.push(workspace_setup_action(WorkspaceSetupActionSpec {
+            id: "map-services",
+            title: "Map observed services",
+            detail: "After at least one project is detected, connect noisy or critical service ids to their real project paths.",
+            href: Some("/systems"),
+            command: Some("inferra workspace services".into()),
+            config: Vec::new(),
+            manifest_path: None,
+            manifest_snippet: None,
+        }));
     }
 
     actions.truncate(4);
@@ -1244,16 +1244,16 @@ fn build_workspace_app_setup_guide(
             "The app is relying on inferred metadata only, which is weaker than an explicit app manifest.",
         ));
         if let Some(snippet) = workspace_app_manifest_snippet(app) {
-            actions.push(workspace_setup_action(
-                "create-app-manifest",
-                "Create `.inferra/app.toml`",
-                "Register the app with explicit metadata so future scans keep stable URLs, logs, and process identity.",
-                Some("/workspace"),
-                None,
-                Vec::new(),
-                workspace_app_manifest_path(app),
-                Some(snippet),
-            ));
+            actions.push(workspace_setup_action(WorkspaceSetupActionSpec {
+                id: "create-app-manifest",
+                title: "Create `.inferra/app.toml`",
+                detail: "Register the app with explicit metadata so future scans keep stable URLs, logs, and process identity.",
+                href: Some("/workspace"),
+                command: None,
+                config: Vec::new(),
+                manifest_path: workspace_app_manifest_path(app),
+                manifest_snippet: Some(snippet),
+            }));
         }
     }
     if !has_readable_logs {
@@ -1291,16 +1291,16 @@ fn build_workspace_app_setup_guide(
             "No observed service is mapped back to this app yet",
             "The app is known to the workspace view, but service ownership has not been established for incidents and event drilldowns.",
         ));
-        actions.push(workspace_setup_action(
-            "map-service-to-app",
-            "Map a service to this app",
-            "Once a relevant service id appears in Systems, map it to this app's project so evidence and incidents line up.",
-            Some("/systems"),
-            Some("inferra workspace services".into()),
-            Vec::new(),
-            None,
-            None,
-        ));
+        actions.push(workspace_setup_action(WorkspaceSetupActionSpec {
+            id: "map-service-to-app",
+            title: "Map a service to this app",
+            detail: "Once a relevant service id appears in Systems, map it to this app's project so evidence and incidents line up.",
+            href: Some("/systems"),
+            command: Some("inferra workspace services".into()),
+            config: Vec::new(),
+            manifest_path: None,
+            manifest_snippet: None,
+        }));
     }
     if !is_running && has_project {
         score -= 10;
@@ -1310,29 +1310,29 @@ fn build_workspace_app_setup_guide(
             "The project is registered, but no live runtime is attached right now",
             "Starting the app and rescanning gives Inferra process resources, runtime state, and stronger endpoint evidence.",
         ));
-        actions.push(workspace_setup_action(
-            "start-app-and-rescan",
-            "Start the app and rescan",
-            "Inferra can keep the project registered while it is offline, but live runtime signals make the app view materially more useful.",
-            Some("/workspace"),
-            Some("inferra workspace map".into()),
-            Vec::new(),
-            None,
-            None,
-        ));
+        actions.push(workspace_setup_action(WorkspaceSetupActionSpec {
+            id: "start-app-and-rescan",
+            title: "Start the app and rescan",
+            detail: "Inferra can keep the project registered while it is offline, but live runtime signals make the app view materially more useful.",
+            href: Some("/workspace"),
+            command: Some("inferra workspace map".into()),
+            config: Vec::new(),
+            manifest_path: None,
+            manifest_snippet: None,
+        }));
     }
 
     if has_manifest && !has_readable_logs && workspace_app_manifest_snippet(app).is_some() {
-        actions.push(workspace_setup_action(
-            "extend-app-manifest",
-            "Expand the existing manifest",
-            "Add the missing URL, logs, or heartbeat fields to the current `.inferra/app.toml` so the app view stops depending on guesswork.",
-            Some("/workspace"),
-            None,
-            Vec::new(),
-            workspace_app_manifest_path(app),
-            workspace_app_manifest_snippet(app),
-        ));
+        actions.push(workspace_setup_action(WorkspaceSetupActionSpec {
+            id: "extend-app-manifest",
+            title: "Expand the existing manifest",
+            detail: "Add the missing URL, logs, or heartbeat fields to the current `.inferra/app.toml` so the app view stops depending on guesswork.",
+            href: Some("/workspace"),
+            command: None,
+            config: Vec::new(),
+            manifest_path: workspace_app_manifest_path(app),
+            manifest_snippet: workspace_app_manifest_snippet(app),
+        }));
     }
 
     actions.truncate(4);
@@ -1582,25 +1582,27 @@ fn workspace_setup_issue(
     }
 }
 
-fn workspace_setup_action(
-    id: &str,
-    title: &str,
-    detail: &str,
-    href: Option<&str>,
+struct WorkspaceSetupActionSpec<'a> {
+    id: &'a str,
+    title: &'a str,
+    detail: &'a str,
+    href: Option<&'a str>,
     command: Option<String>,
     config: Vec<WorkspaceConfigSuggestion>,
     manifest_path: Option<String>,
     manifest_snippet: Option<String>,
-) -> WorkspaceSetupAction {
+}
+
+fn workspace_setup_action(spec: WorkspaceSetupActionSpec<'_>) -> WorkspaceSetupAction {
     WorkspaceSetupAction {
-        id: id.into(),
-        title: title.into(),
-        detail: detail.into(),
-        href: href.map(str::to_string),
-        command,
-        config,
-        manifest_path,
-        manifest_snippet,
+        id: spec.id.into(),
+        title: spec.title.into(),
+        detail: spec.detail.into(),
+        href: spec.href.map(str::to_string),
+        command: spec.command,
+        config: spec.config,
+        manifest_path: spec.manifest_path,
+        manifest_snippet: spec.manifest_snippet,
     }
 }
 

@@ -1238,7 +1238,7 @@ fn workspace_root_candidate_prefers_home_roots_when_candidate_is_under_home() {
     let candidate = scan_workspace_root_candidate(
         &config,
         &scan_root,
-        &[scan_root.clone()],
+        std::slice::from_ref(&scan_root),
         candidate,
         "manual",
     )
