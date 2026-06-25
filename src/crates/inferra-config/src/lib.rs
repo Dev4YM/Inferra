@@ -217,6 +217,19 @@ pub fn storage_retention_hours(config: &TomlValue) -> i64 {
         .max(1)
 }
 
+/// `[storage].busy_timeout_ms` — milliseconds a SQLite connection waits on a locked
+/// db before returning `SQLITE_BUSY`. Defaults to 5000. Drives the centralized
+/// `open_connection` helper in `inferra-storage` so concurrent collectors + ingest +
+/// reads no longer hit "database is locked".
+pub fn storage_busy_timeout_ms(config: &TomlValue) -> u64 {
+    config
+        .get("storage")
+        .and_then(|s| s.get("busy_timeout_ms"))
+        .and_then(|v| v.as_integer())
+        .unwrap_or(5000)
+        .max(0) as u64
+}
+
 /// Keys under `attributes` in ingested JSON copied into `event_attributes` (see observability plan).
 pub fn observability_indexed_attribute_keys(config: &TomlValue) -> Vec<String> {
     let mut out = Vec::new();

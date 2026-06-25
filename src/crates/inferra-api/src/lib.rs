@@ -19,8 +19,8 @@ use inferra_config::{
     apply_config_put, config_to_json, experience_from_config, load_merged_config,
     observability_export_enabled, observability_export_url, observability_logs_fts_enabled,
     observability_otlp_logs_enabled, observability_otlp_max_logs_per_request,
-    observability_otlp_max_payload_bytes, resolve_data_dir, server_listen, storage_retention_hours,
-    Paths,
+    observability_otlp_max_payload_bytes, resolve_data_dir, server_listen, storage_busy_timeout_ms,
+    storage_retention_hours, Paths,
 };
 use inferra_contracts::{
     AiDoctorResponse, AiStatusResponse, ApiVersionResponse, CollectorRow, CollectorsResponse,
@@ -41,9 +41,9 @@ use inferra_core::{
     AdaptiveArtifactSelection, AdaptiveSavedReviewViewDraft, OverviewRuntimeSignals,
 };
 use inferra_storage::{
-    initialize_databases, AdaptiveLearningAuditQuery, AdaptiveLearningHistoryQuery, EventsStore,
-    IncidentsStore, LogsQuery, StoredAiGeneration, StoredAiTrace, StoredExplanation,
-    StoredFeedback, StoredUiSnapshot,
+    initialize_databases, set_busy_timeout_ms, AdaptiveLearningAuditQuery,
+    AdaptiveLearningHistoryQuery, EventsStore, IncidentsStore, LogsQuery, StoredAiGeneration,
+    StoredAiTrace, StoredExplanation, StoredFeedback, StoredUiSnapshot,
 };
 use serde_json::{json, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
@@ -378,6 +378,9 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let merged = load_merged_config(&paths.config_path)?;
+    // Apply the config-driven SQLite busy_timeout to every connection opened via
+    // the centralized storage helper (concurrency hardening, architecture 3.2).
+    set_busy_timeout_ms(storage_busy_timeout_ms(&merged));
     let collectors_auto_start = merged
         .get("collectors")
         .and_then(|value| value.get("auto_start"))

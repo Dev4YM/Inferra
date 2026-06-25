@@ -19,6 +19,9 @@ wal_mode = true
 prune_interval_seconds = 60
 enable_mmap = true
 mmap_size_mb = 256
+# Milliseconds a SQLite connection waits on a locked db before returning SQLITE_BUSY.
+# Applied to every connection via the centralized open helper in inferra-storage.
+busy_timeout_ms = 5000
 
 [observability.indexed_attributes]
 # Flat OTel-style keys under JSON `attributes` copied into SQLite `event_attributes` on ingest.

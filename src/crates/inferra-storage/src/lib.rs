@@ -605,6 +605,45 @@ struct DedupWindowState {
     window_end: String,
 }
 
+/// Default `busy_timeout` (milliseconds) applied to every connection when no
+/// config-driven value is supplied. Eliminates immediate `SQLITE_BUSY` under
+/// concurrent collectors + ingest + reads.
+pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5000;
+
+static CONFIGURED_BUSY_TIMEOUT_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(DEFAULT_BUSY_TIMEOUT_MS);
+
+/// Override the process-wide `busy_timeout` applied to every connection opened via
+/// the store `open` helpers. Called once at server startup from the resolved config
+/// (`[storage].busy_timeout_ms`). When unset, [`DEFAULT_BUSY_TIMEOUT_MS`] is used.
+pub fn set_busy_timeout_ms(ms: u64) {
+    CONFIGURED_BUSY_TIMEOUT_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn effective_busy_timeout_ms() -> u64 {
+    CONFIGURED_BUSY_TIMEOUT_MS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Open a SQLite connection with the concurrency pragmas applied centrally.
+///
+/// Sets `busy_timeout` (concurrent writers/reads wait instead of failing with
+/// `SQLITE_BUSY`/"database is locked"), `synchronous = NORMAL` (safe with WAL),
+/// and re-asserts WAL journal mode (idempotent, persistent db-level setting).
+///
+/// Every `Connection::open` site in this crate routes through this helper so the
+/// open logic stays in one place for M5 connection pooling to wrap.
+pub fn open_connection(path: &Path, busy_timeout_ms: u64) -> Result<Connection> {
+    let conn =
+        Connection::open(path).with_context(|| format!("open sqlite db {}", path.display()))?;
+    conn.execute_batch(&format!(
+        "PRAGMA busy_timeout = {busy_timeout_ms}; \
+         PRAGMA synchronous = NORMAL; \
+         PRAGMA journal_mode = WAL;"
+    ))
+    .context("apply sqlite concurrency pragmas")?;
+    Ok(conn)
+}
+
 pub struct EventsStore {
     conn: Connection,
 }
@@ -614,8 +653,8 @@ impl EventsStore {
         if !path.exists() {
             return Ok(None);
         }
-        let conn =
-            Connection::open(path).with_context(|| format!("open events db {}", path.display()))?;
+        let conn = open_connection(path, effective_busy_timeout_ms())
+            .with_context(|| format!("open events db {}", path.display()))?;
         Ok(Some(Self { conn }))
     }
 
@@ -1811,7 +1850,8 @@ pub fn probe_database_writable(path: &Path) -> Result<(), String> {
     if !path.exists() {
         return Err(format!("database not found: {}", path.display()));
     }
-    let conn = Connection::open(path).map_err(|error| format!("open: {error}"))?;
+    let conn = open_connection(path, effective_busy_timeout_ms())
+        .map_err(|error| format!("open: {error}"))?;
     let quick: String = conn
         .query_row("PRAGMA quick_check", [], |row| row.get(0))
         .map_err(|error| format!("quick_check: {error}"))?;
@@ -1832,7 +1872,7 @@ impl IncidentsStore {
         if !path.exists() {
             return Ok(None);
         }
-        let conn = Connection::open(path)
+        let conn = open_connection(path, effective_busy_timeout_ms())
             .with_context(|| format!("open incidents db {}", path.display()))?;
         Ok(Some(Self { conn }))
     }
@@ -3795,12 +3835,11 @@ impl IncidentsStore {
             fs::create_dir_all(parent)
                 .with_context(|| format!("create archive dir {}", parent.display()))?;
         }
-        let archive_conn = Connection::open(archive_db_path)
+        let archive_conn = open_connection(archive_db_path, effective_busy_timeout_ms())
             .with_context(|| format!("open archive db {}", archive_db_path.display()))?;
         archive_conn
             .execute_batch(
-                "PRAGMA journal_mode=WAL;
-                 CREATE TABLE IF NOT EXISTS archived_incidents (
+                "CREATE TABLE IF NOT EXISTS archived_incidents (
                      incident_id TEXT PRIMARY KEY,
                      state TEXT NOT NULL,
                      archived_at TEXT NOT NULL,
@@ -3859,11 +3898,10 @@ impl IncidentsStore {
 }
 
 fn initialize_events_db(path: &Path) -> Result<()> {
-    let conn = Connection::open(path)
+    let conn = open_connection(path, effective_busy_timeout_ms())
         .with_context(|| format!("open events db for initialization {}", path.display()))?;
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL;
-         CREATE TABLE IF NOT EXISTS _schema_version (
+        "CREATE TABLE IF NOT EXISTS _schema_version (
              schema_name TEXT PRIMARY KEY,
              version INTEGER NOT NULL,
              applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -4028,11 +4066,10 @@ fn initialize_events_db(path: &Path) -> Result<()> {
 }
 
 fn initialize_incidents_db(path: &Path) -> Result<()> {
-    let conn = Connection::open(path)
+    let conn = open_connection(path, effective_busy_timeout_ms())
         .with_context(|| format!("open incidents db for initialization {}", path.display()))?;
     conn.execute_batch(
-        "PRAGMA journal_mode=WAL;
-         CREATE TABLE IF NOT EXISTS _schema_version (
+        "CREATE TABLE IF NOT EXISTS _schema_version (
              schema_name TEXT PRIMARY KEY,
              version INTEGER NOT NULL,
              applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
@@ -4677,6 +4714,112 @@ mod tests {
         (OffsetDateTime::now_utc() - Duration::minutes(minutes_ago))
             .format(&time::format_description::well_known::Rfc3339)
             .expect("format recent timestamp")
+    }
+
+    // Serializes tests that read/write the process-wide busy_timeout so a test that
+    // calls `set_busy_timeout_ms` cannot race with one that asserts the default.
+    static BUSY_TIMEOUT_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn open_connection_sets_busy_timeout_synchronous_and_wal() {
+        let (_root, events_db, _incidents_db) = temp_db_paths("open-pragmas");
+        initialize_databases(&events_db, &_incidents_db).expect("initialize dbs");
+        let conn =
+            open_connection(&events_db, 7500).expect("open connection with custom busy_timeout");
+        let busy: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .expect("read busy_timeout");
+        assert_eq!(busy, 7500);
+        let sync: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .expect("read synchronous");
+        assert_eq!(sync, 1); // 1 = NORMAL
+        let journal: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .expect("read journal_mode");
+        assert_eq!(journal, "wal");
+    }
+
+    #[test]
+    fn events_store_open_applies_default_busy_timeout_and_synchronous() {
+        let _guard = BUSY_TIMEOUT_GUARD.lock().unwrap();
+        let (_root, events_db, _incidents_db) = temp_db_paths("store-pragmas");
+        initialize_databases(&events_db, &_incidents_db).expect("initialize dbs");
+        let store = EventsStore::open(&events_db)
+            .expect("open events result")
+            .expect("events store present");
+        let busy: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .expect("read busy_timeout");
+        assert_eq!(busy, DEFAULT_BUSY_TIMEOUT_MS as i64);
+        let sync: i64 = store
+            .conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .expect("read synchronous");
+        assert_eq!(sync, 1); // 1 = NORMAL
+    }
+
+    #[test]
+    fn incidents_store_open_applies_default_busy_timeout_and_synchronous() {
+        let _guard = BUSY_TIMEOUT_GUARD.lock().unwrap();
+        let (_root, _events_db, incidents_db) = temp_db_paths("incidents-store-pragmas");
+        initialize_databases(&_events_db, &incidents_db).expect("initialize dbs");
+        let store = IncidentsStore::open(&incidents_db)
+            .expect("open incidents result")
+            .expect("incidents store present");
+        let busy: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .expect("read busy_timeout");
+        assert_eq!(busy, DEFAULT_BUSY_TIMEOUT_MS as i64);
+        let sync: i64 = store
+            .conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .expect("read synchronous");
+        assert_eq!(sync, 1); // 1 = NORMAL
+    }
+
+    #[test]
+    fn set_busy_timeout_ms_overrides_default_for_store_open() {
+        let _guard = BUSY_TIMEOUT_GUARD.lock().unwrap();
+        set_busy_timeout_ms(9999);
+        let (_root, events_db, _incidents_db) = temp_db_paths("override-busy-timeout");
+        initialize_databases(&events_db, &_incidents_db).expect("initialize dbs");
+        let store = EventsStore::open(&events_db)
+            .expect("open events result")
+            .expect("events store present");
+        let busy: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .expect("read busy_timeout");
+        assert_eq!(busy, 9999);
+        // Restore the default so other tests are unaffected.
+        set_busy_timeout_ms(DEFAULT_BUSY_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn open_connection_concurrent_writers_wait_instead_of_immediate_busy() {
+        // conn1 holds a write transaction briefly (in a background thread) while
+        // conn2 tries to begin a write transaction. With busy_timeout armed, conn2
+        // waits for conn1 to commit (well within the 5000ms timeout) instead of
+        // failing immediately with SQLITE_BUSY.
+        let (_root, events_db, _incidents_db) = temp_db_paths("concurrent-busy");
+        initialize_databases(&events_db, &_incidents_db).expect("initialize dbs");
+        let conn1 = open_connection(&events_db, 5000).expect("open conn1");
+        let conn2 = open_connection(&events_db, 5000).expect("open conn2");
+        conn1
+            .execute_batch("BEGIN IMMEDIATE;")
+            .expect("begin conn1 write tx");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            conn1.execute_batch("COMMIT;").expect("commit conn1");
+        });
+        // conn2 acquires the write lock after conn1 commits (within busy_timeout).
+        conn2
+            .execute_batch("BEGIN IMMEDIATE; COMMIT;")
+            .expect("conn2 waits for conn1 then commits");
+        releaser.join().expect("join conn1 releaser thread");
     }
 
     #[test]
