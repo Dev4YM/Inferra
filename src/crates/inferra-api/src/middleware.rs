@@ -4,7 +4,7 @@ use crate::AppState;
 use axum::{
     body::Body,
     extract::{ConnectInfo, State},
-    http::{Request, StatusCode},
+    http::{HeaderValue, Request, StatusCode},
     middleware::Next,
     response::{IntoResponse, Response},
     Json,
@@ -12,12 +12,17 @@ use axum::{
 use serde_json::json;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 use toml::Value as TomlValue;
 
 pub const CSP_POLICY: &str =
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'";
+
+/// Lazily-validated CSP header value. Parsing happens once at first use; the
+/// request-time path only clones an already-valid `HeaderValue` and can never
+/// panic on a malformed policy.
+static CSP_HEADER: LazyLock<HeaderValue> = LazyLock::new(|| HeaderValue::from_static(CSP_POLICY));
 
 /// Apply production HTTP middleware (security, CSP, rate limits) to a router.
 pub fn apply_http_middleware(state: crate::AppState, router: axum::Router) -> axum::Router {
@@ -184,7 +189,7 @@ pub async fn csp_middleware(request: Request<Body>, next: Next) -> Response {
     let mut response = next.run(request).await;
     response.headers_mut().insert(
         axum::http::header::CONTENT_SECURITY_POLICY,
-        CSP_POLICY.parse().expect("valid CSP header"),
+        CSP_HEADER.clone(),
     );
     response
 }
@@ -272,7 +277,7 @@ impl RateLimitState {
     }
 
     fn sync_limits(&self, chat_rate: f64, explain_rate: f64) {
-        let mut inner = self.inner.lock().expect("rate limit lock");
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if (inner.chat_rate - chat_rate).abs() > f64::EPSILON {
             inner.chat = HostRateLimiter::new(chat_rate);
             inner.chat_rate = chat_rate;
@@ -280,6 +285,17 @@ impl RateLimitState {
         if (inner.explain_rate - explain_rate).abs() > f64::EPSILON {
             inner.explain = HostRateLimiter::new(explain_rate);
             inner.explain_rate = explain_rate;
+        }
+    }
+
+    /// Charge one token against the named bucket (`"chat"` or `"explain"`) for
+    /// the given key. Poison-tolerant: a prior panic on another thread cannot
+    /// poison the mutex and 500 every subsequent request.
+    fn consume(&self, bucket: &str, key: &str) -> bool {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        match bucket {
+            "chat" => inner.chat.consume(key),
+            _ => inner.explain.consume(key),
         }
     }
 }
@@ -325,13 +341,7 @@ pub async fn rate_limit_middleware(
 
     state.rate_limits.sync_limits(chat_rate, explain_rate);
     let key = rate_limit_key(peer_addr(&request));
-    let allowed = {
-        let mut inner = state.rate_limits.inner.lock().expect("rate limit lock");
-        match bucket {
-            "chat" => inner.chat.consume(&key),
-            _ => inner.explain.consume(&key),
-        }
-    };
+    let allowed = state.rate_limits.consume(bucket, &key);
     if !allowed {
         let detail = if bucket == "chat" {
             "chat rate limit exceeded"
@@ -396,5 +406,33 @@ mod tests {
     fn loopback_detection() {
         assert!(is_loopback_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert!(!is_loopback_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+    }
+
+    #[test]
+    fn rate_limit_state_survives_mutex_poison() {
+        let state = RateLimitState::new(30.0, 15.0);
+        // Poison the inner mutex by panicking while holding the guard.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = state.inner.lock().unwrap();
+            panic!("poison the rate-limit mutex");
+        }));
+        assert!(result.is_err(), "setup panic must occur");
+
+        // After poisoning, sync_limits must not panic (poison-tolerant access).
+        state.sync_limits(40.0, 20.0);
+
+        // The consume path used by the middleware must also still work and
+        // return a normal allowed/blocked decision instead of panicking.
+        let allowed = state.consume("chat", "loopback");
+        assert!(allowed, "first consume after poison should be allowed");
+    }
+
+    #[test]
+    fn csp_header_value_parses_without_runtime_failure() {
+        // The lazily-validated CSP header must be usable on the hot path
+        // without any parse/expect that could panic at request time.
+        let value = CSP_HEADER.as_bytes();
+        assert!(!value.is_empty(), "CSP header value must be non-empty");
+        assert_eq!(value, CSP_POLICY.as_bytes());
     }
 }
