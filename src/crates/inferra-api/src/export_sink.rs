@@ -869,6 +869,7 @@ bearer_token = ""
             workspace_refresh: Arc::new(AsyncMutex::new(())),
             ui_dist,
             rate_limits: Arc::new(crate::middleware::RateLimitState::new(30.0, 15.0)),
+            last_prune: Arc::new(RwLock::new(None)),
         };
         (state, root)
     }

@@ -1877,6 +1877,78 @@ impl IncidentsStore {
         Ok(Some(Self { conn }))
     }
 
+    /// Prune aged rows from the incidents db: `ai_generations` (by `created_at`) and
+    /// `ui_snapshots` (by `updated_at`). Rows older than `retention_hours` (clamped to
+    /// a 1-hour minimum) are physically deleted; in-window rows are kept. Returns the
+    /// total number of rows removed. Mirrors `EventsStore::prune_expired`.
+    pub fn prune_expired(&self, retention_hours: i64) -> Result<usize> {
+        let cutoff = format!("-{} hours", retention_hours.max(1));
+        let ai_removed = self
+            .conn
+            .execute(
+                "DELETE FROM ai_generations WHERE created_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)",
+                rusqlite::params![cutoff],
+            )
+            .context("prune aged ai_generations")?;
+        let ui_removed = self
+            .conn
+            .execute(
+                "DELETE FROM ui_snapshots WHERE updated_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)",
+                rusqlite::params![cutoff],
+            )
+            .context("prune aged ui_snapshots")?;
+        Ok(ai_removed + ui_removed)
+    }
+
+    /// Persist last-prune metadata (timestamp + rows removed) so the M5 maintenance
+    /// endpoint can report it. Idempotent upsert into `maintenance_meta`.
+    pub fn record_last_prune(&self, timestamp: &str, rows_removed: i64) -> Result<()> {
+        self.conn
+            .execute(
+                "INSERT INTO maintenance_meta (key, value, updated_at) VALUES ('last_prune_at', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                rusqlite::params![timestamp, timestamp],
+            )
+            .context("record last_prune_at")?;
+        self.conn
+            .execute(
+                "INSERT INTO maintenance_meta (key, value, updated_at) VALUES ('last_prune_rows_removed', ?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                rusqlite::params![rows_removed.to_string(), timestamp],
+            )
+            .context("record last_prune_rows_removed")?;
+        Ok(())
+    }
+
+    /// Read last-prune metadata previously recorded by `record_last_prune`, or `None`
+    /// when no prune has run yet. Used by the M5 maintenance surface.
+    pub fn last_prune_meta(&self) -> Result<Option<(String, i64)>> {
+        let at: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM maintenance_meta WHERE key = 'last_prune_at'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .context("query last_prune_at")?;
+        let Some(at) = at else {
+            return Ok(None);
+        };
+        let rows: i64 = self
+            .conn
+            .query_row(
+                "SELECT value FROM maintenance_meta WHERE key = 'last_prune_rows_removed'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .context("query last_prune_rows_removed")?
+            .and_then(|raw| raw.parse().ok())
+            .unwrap_or(0);
+        Ok(Some((at, rows)))
+    }
+
     pub fn upsert_ui_snapshot(
         &self,
         data_type: &str,
@@ -4337,6 +4409,11 @@ fn initialize_incidents_db(path: &Path) -> Result<()> {
              artifact_id TEXT NOT NULL,
              PRIMARY KEY (view_id, artifact_kind, artifact_id)
          );
+         CREATE TABLE IF NOT EXISTS maintenance_meta (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL DEFAULT '',
+             updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+         );
          CREATE INDEX IF NOT EXISTS idx_incidents_state ON incidents(state);
          CREATE INDEX IF NOT EXISTS idx_incidents_updated ON incidents(updated_at);
          CREATE INDEX IF NOT EXISTS idx_incidents_created ON incidents(created_at);
@@ -5115,6 +5192,197 @@ mod tests {
             .expect("fresh attr count");
         assert_eq!(old_attrs, 0);
         assert_eq!(fresh_attrs, 1);
+    }
+
+    #[test]
+    fn incidents_prune_removes_aged_ai_generations_and_keeps_in_window() {
+        let (_root, events_db, incidents_db) = temp_db_paths("incidents-prune-ai-generations");
+        initialize_databases(&events_db, &incidents_db).expect("initialize dbs");
+        let store = IncidentsStore::open(&incidents_db)
+            .expect("open incidents result")
+            .expect("incidents store present");
+        let make_gen = |id: &str, created_at: &str| StoredAiGeneration {
+            generation_id: id.into(),
+            scope_key: "overview".into(),
+            focus: "incidents".into(),
+            mode: "ask".into(),
+            question: "q".into(),
+            response: serde_json::json!({}),
+            bundle_hash: "h".into(),
+            used_ai: false,
+            provider: serde_json::json!({}),
+            created_at: created_at.into(),
+        };
+        store
+            .add_ai_generation(&make_gen("g-old", &recent_iso(240)))
+            .expect("insert old ai generation");
+        store
+            .add_ai_generation(&make_gen("g-fresh", &recent_iso(5)))
+            .expect("insert fresh ai generation");
+
+        let removed = store.prune_expired(2).expect("prune incidents");
+        assert_eq!(removed, 1);
+        let remaining: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM ai_generations", [], |row| row.get(0))
+            .expect("count ai_generations");
+        assert_eq!(remaining, 1);
+        let kept: String = store
+            .conn
+            .query_row("SELECT generation_id FROM ai_generations", [], |row| {
+                row.get(0)
+            })
+            .expect("read kept id");
+        assert_eq!(kept, "g-fresh");
+    }
+
+    #[test]
+    fn incidents_prune_removes_aged_ui_snapshots_and_keeps_in_window() {
+        let (_root, events_db, incidents_db) = temp_db_paths("incidents-prune-ui-snapshots");
+        initialize_databases(&events_db, &incidents_db).expect("initialize dbs");
+        let store = IncidentsStore::open(&incidents_db)
+            .expect("open incidents result")
+            .expect("incidents store present");
+        store
+            .upsert_ui_snapshot(
+                "snapshot-old",
+                &serde_json::json!({"v": 1}),
+                "inferra_core",
+                None,
+            )
+            .expect("insert old ui snapshot");
+        store
+            .upsert_ui_snapshot(
+                "snapshot-fresh",
+                &serde_json::json!({"v": 2}),
+                "inferra_core",
+                None,
+            )
+            .expect("insert fresh ui snapshot");
+        // Backdate one snapshot's updated_at to well past retention.
+        store
+            .conn
+            .execute(
+                "UPDATE ui_snapshots SET updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-4 hours') WHERE data_type = 'snapshot-old'",
+                [],
+            )
+            .expect("backdate old snapshot");
+
+        let removed = store.prune_expired(2).expect("prune incidents");
+        assert_eq!(removed, 1);
+        let remaining: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM ui_snapshots", [], |row| row.get(0))
+            .expect("count ui_snapshots");
+        assert_eq!(remaining, 1);
+        assert!(store
+            .ui_snapshot("snapshot-fresh")
+            .expect("query fresh snapshot")
+            .is_some());
+        assert!(store
+            .ui_snapshot("snapshot-old")
+            .expect("query old snapshot")
+            .is_none());
+    }
+
+    #[test]
+    fn incidents_prune_clamps_retention_to_one_hour_minimum() {
+        let (_root, events_db, incidents_db) = temp_db_paths("incidents-prune-clamp");
+        initialize_databases(&events_db, &incidents_db).expect("initialize dbs");
+        let store = IncidentsStore::open(&incidents_db)
+            .expect("open incidents result")
+            .expect("incidents store present");
+        store
+            .add_ai_generation(&StoredAiGeneration {
+                generation_id: "g-30m".into(),
+                scope_key: "overview".into(),
+                focus: "incidents".into(),
+                mode: "ask".into(),
+                question: "q".into(),
+                response: serde_json::json!({}),
+                bundle_hash: "h".into(),
+                used_ai: false,
+                provider: serde_json::json!({}),
+                created_at: recent_iso(30),
+            })
+            .expect("insert 30m-old ai generation");
+        store
+            .add_ai_generation(&StoredAiGeneration {
+                generation_id: "g-2h".into(),
+                scope_key: "overview".into(),
+                focus: "incidents".into(),
+                mode: "ask".into(),
+                question: "q".into(),
+                response: serde_json::json!({}),
+                bundle_hash: "h".into(),
+                used_ai: false,
+                provider: serde_json::json!({}),
+                created_at: recent_iso(120),
+            })
+            .expect("insert 2h-old ai generation");
+        // retention_hours=0 must clamp to 1h: 30m row kept, 2h row pruned.
+        let removed = store.prune_expired(0).expect("prune incidents");
+        assert_eq!(removed, 1);
+        let kept: String = store
+            .conn
+            .query_row("SELECT generation_id FROM ai_generations", [], |row| {
+                row.get(0)
+            })
+            .expect("read kept id");
+        assert_eq!(kept, "g-30m");
+    }
+
+    #[test]
+    fn incidents_prune_is_noop_on_empty_db() {
+        let (_root, events_db, incidents_db) = temp_db_paths("incidents-prune-empty");
+        initialize_databases(&events_db, &incidents_db).expect("initialize dbs");
+        let store = IncidentsStore::open(&incidents_db)
+            .expect("open incidents result")
+            .expect("incidents store present");
+        let removed = store.prune_expired(72).expect("prune empty incidents");
+        assert_eq!(removed, 0);
+        let ai: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM ai_generations", [], |row| row.get(0))
+            .expect("count ai_generations");
+        let ui: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM ui_snapshots", [], |row| row.get(0))
+            .expect("count ui_snapshots");
+        assert_eq!(ai, 0);
+        assert_eq!(ui, 0);
+    }
+
+    #[test]
+    fn last_prune_meta_round_trips_and_defaults_to_none() {
+        let (_root, events_db, incidents_db) = temp_db_paths("last-prune-meta");
+        initialize_databases(&events_db, &incidents_db).expect("initialize dbs");
+        let store = IncidentsStore::open(&incidents_db)
+            .expect("open incidents result")
+            .expect("incidents store present");
+        assert!(store
+            .last_prune_meta()
+            .expect("read meta before record")
+            .is_none());
+        store
+            .record_last_prune("2026-06-25T10:00:00Z", 7)
+            .expect("record last prune");
+        let (at, rows) = store
+            .last_prune_meta()
+            .expect("read meta after record")
+            .expect("meta present");
+        assert_eq!(at, "2026-06-25T10:00:00Z");
+        assert_eq!(rows, 7);
+        // A second record overwrites the first.
+        store
+            .record_last_prune("2026-06-25T11:00:00Z", 0)
+            .expect("record second prune");
+        let (at, rows) = store
+            .last_prune_meta()
+            .expect("read meta after overwrite")
+            .expect("meta present");
+        assert_eq!(at, "2026-06-25T11:00:00Z");
+        assert_eq!(rows, 0);
     }
 
     #[test]

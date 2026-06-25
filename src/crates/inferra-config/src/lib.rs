@@ -217,6 +217,18 @@ pub fn storage_retention_hours(config: &TomlValue) -> i64 {
         .max(1)
 }
 
+/// `[storage].prune_interval_seconds` — how often the periodic retention prune task
+/// fires (architecture 3.1). Defaults to 60. Clamped to a 1-second minimum so a
+/// misconfigured zero/negative value cannot busy-loop the maintenance task.
+pub fn storage_prune_interval_seconds(config: &TomlValue) -> u64 {
+    config
+        .get("storage")
+        .and_then(|s| s.get("prune_interval_seconds"))
+        .and_then(|v| v.as_integer())
+        .unwrap_or(60)
+        .max(1) as u64
+}
+
 /// `[storage].busy_timeout_ms` — milliseconds a SQLite connection waits on a locked
 /// db before returning `SQLITE_BUSY`. Defaults to 5000. Drives the centralized
 /// `open_connection` helper in `inferra-storage` so concurrent collectors + ingest +

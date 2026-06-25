@@ -20,7 +20,7 @@ use inferra_config::{
     observability_export_enabled, observability_export_url, observability_logs_fts_enabled,
     observability_otlp_logs_enabled, observability_otlp_max_logs_per_request,
     observability_otlp_max_payload_bytes, resolve_data_dir, server_listen, storage_busy_timeout_ms,
-    storage_retention_hours, Paths,
+    storage_prune_interval_seconds, storage_retention_hours, Paths,
 };
 use inferra_contracts::{
     AiDoctorResponse, AiStatusResponse, ApiVersionResponse, CollectorRow, CollectorsResponse,
@@ -219,6 +219,15 @@ pub struct AppState {
     pub workspace_refresh: Arc<Mutex<()>>,
     pub ui_dist: PathBuf,
     pub rate_limits: Arc<middleware::RateLimitState>,
+    pub last_prune: Arc<RwLock<Option<LastPruneMeta>>>,
+}
+
+/// Last-prune metadata tracked by the periodic retention task (architecture 3.1) and
+/// exposed later by the M5 maintenance endpoint. Mirrors the `maintenance_meta` row.
+#[derive(Clone, Debug)]
+pub struct LastPruneMeta {
+    pub at: String,
+    pub rows_removed: i64,
 }
 
 #[derive(Default)]
@@ -405,6 +414,7 @@ where
         workspace_refresh: Arc::new(Mutex::new(())),
         ui_dist,
         rate_limits: Arc::new(middleware::RateLimitState::new(chat_rate, explain_rate)),
+        last_prune: Arc::new(RwLock::new(None)),
     };
     if collectors_auto_start {
         state
@@ -416,6 +426,17 @@ where
             )
             .await?;
     }
+    // Share the shutdown signal with the periodic retention task so it can select on it
+    // (architecture 3.1) instead of only being aborted after serve returns.
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let shutdown_for_axum = {
+        let tx = shutdown_tx.clone();
+        async move {
+            shutdown.await;
+            let _ = tx.send(true);
+        }
+    };
+    let retention_handle = tokio::spawn(retention_task(state.clone(), shutdown_rx));
     tokio::spawn(scanner_service_loop(state.clone()));
     let export_handle = {
         let cfg = state.config.read().await;
@@ -434,11 +455,12 @@ where
         listener,
         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown)
+    .with_graceful_shutdown(shutdown_for_axum)
     .await;
     if let Some(handle) = export_handle {
         handle.abort();
     }
+    retention_handle.abort();
     serve_result?;
     Ok(())
 }
@@ -466,6 +488,68 @@ async fn scanner_service_loop(state: AppState) {
             }
         }
         tokio::time::sleep(Duration::from_secs(interval_seconds)).await;
+    }
+}
+
+/// Periodic retention maintenance task (architecture 3.1). Runs one prune pass at
+/// startup, then on every `prune_interval_seconds` interval. Honors graceful shutdown
+/// by selecting on the shared shutdown signal, and skips a pass when storage is
+/// degraded (disk-full/readonly). Tracks last-prune metadata for the M5 maintenance
+/// endpoint.
+async fn retention_task(state: AppState, mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    // One prune pass at startup so expired rows are gone shortly after /healthz ready.
+    run_prune_pass(&state).await;
+    loop {
+        let cfg = state.config.read().await.clone();
+        let interval_seconds = storage_prune_interval_seconds(&cfg);
+        tokio::select! {
+            _ = shutdown.changed() => break,
+            _ = tokio::time::sleep(Duration::from_secs(interval_seconds)) => {}
+        }
+        if *shutdown.borrow() {
+            break;
+        }
+        run_prune_pass(&state).await;
+    }
+}
+
+/// Execute a single prune pass: skip when storage is degraded, otherwise open both
+/// stores in `spawn_blocking`, prune expired rows, and record last-prune metadata.
+async fn run_prune_pass(state: &AppState) {
+    if !storage_degraded_reasons(state.paths.as_ref()).is_empty() {
+        tracing::debug!("retention prune skipped: storage degraded");
+        return;
+    }
+    let cfg = state.config.read().await.clone();
+    let retention = storage_retention_hours(&cfg);
+    let events_db = state.paths.events_db.clone();
+    let incidents_db = state.paths.incidents_db.clone();
+    let timestamp = now_iso();
+    let join = tokio::task::spawn_blocking({
+        let timestamp = timestamp.clone();
+        move || -> Result<usize> {
+            let mut total = 0usize;
+            if let Some(store) = EventsStore::open(&events_db)? {
+                total += store.prune_expired(retention)?;
+            }
+            if let Some(store) = IncidentsStore::open(&incidents_db)? {
+                total += store.prune_expired(retention)?;
+                store.record_last_prune(&timestamp, total as i64)?;
+            }
+            Ok(total)
+        }
+    })
+    .await;
+    match join {
+        Ok(Ok(removed)) => {
+            *state.last_prune.write().await = Some(LastPruneMeta {
+                at: timestamp,
+                rows_removed: removed as i64,
+            });
+            tracing::info!(rows_removed = removed, "retention prune complete");
+        }
+        Ok(Err(error)) => tracing::warn!(error = %error, "retention prune failed"),
+        Err(error) => tracing::warn!(error = %error, "retention prune task join failed"),
     }
 }
 
@@ -6265,6 +6349,7 @@ enabled = false
             workspace_refresh: Arc::new(tokio::sync::Mutex::new(())),
             ui_dist,
             rate_limits: Arc::new(middleware::RateLimitState::new(30.0, 15.0)),
+            last_prune: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -6884,6 +6969,236 @@ redact_raw_logs = true
                 .and_then(|value| value.as_str()),
             Some("developer")
         );
+    }
+
+    async fn set_storage_config(state: &AppState, key: &str, value: i64) {
+        let mut cfg = state.config.write().await;
+        let storage = cfg
+            .as_table_mut()
+            .expect("config table")
+            .entry("storage".to_string())
+            .or_insert_with(|| TomlValue::Table(toml::map::Map::new()))
+            .as_table_mut()
+            .expect("storage table");
+        storage.insert(key.to_string(), TomlValue::Integer(value));
+    }
+
+    fn insert_test_event(paths: &Paths, event_id: &str, message: &str) {
+        let mut store = EventsStore::open(&paths.events_db)
+            .expect("open events store")
+            .expect("events store present");
+        let now = now_iso();
+        store
+            .insert_batch_governed(
+                &[inferra_storage::NewEventRecord::minimal(
+                    event_id, &now, "svc", 3, message, "app", &now,
+                )],
+                &inferra_storage::IngestGovernance::default(),
+            )
+            .expect("insert test event");
+    }
+
+    fn backdate_events_inserted_at(paths: &Paths, event_id: &str, hours_ago: i64) {
+        let conn = Connection::open(&paths.events_db).expect("open events for backdate");
+        conn.execute(
+            &format!(
+                "UPDATE events SET inserted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-{hours_ago} hours') WHERE event_id = ?1"
+            ),
+            rusqlite::params![event_id],
+        )
+        .expect("backdate inserted_at");
+    }
+
+    fn backdate_incidents_row(
+        paths: &Paths,
+        table: &str,
+        column: &str,
+        id_value: &str,
+        hours_ago: i64,
+    ) {
+        let conn = Connection::open(&paths.incidents_db).expect("open incidents for backdate");
+        conn.execute(
+            &format!(
+                "UPDATE {table} SET {column} = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-{hours_ago} hours') WHERE generation_id = ?1"
+            ),
+            rusqlite::params![id_value],
+        )
+        .expect("backdate incidents row");
+    }
+
+    fn count_rows(paths: &Paths, table: &str, db: &str) -> i64 {
+        let path = if db == "events" {
+            &paths.events_db
+        } else {
+            &paths.incidents_db
+        };
+        let conn = Connection::open(path).expect("open db for count");
+        conn.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .expect("count rows")
+    }
+
+    #[tokio::test]
+    async fn run_prune_pass_removes_expired_rows_and_records_metadata() {
+        let state = test_state("prune-pass-metadata", false);
+        initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
+            .expect("initialize dbs");
+        insert_test_event(state.paths.as_ref(), "e-old", "old event");
+        insert_test_event(state.paths.as_ref(), "e-fresh", "fresh event");
+        backdate_events_inserted_at(state.paths.as_ref(), "e-old", 100);
+
+        // Seed an aged ai_generation row.
+        {
+            let store = IncidentsStore::open(&state.paths.incidents_db)
+                .expect("open incidents")
+                .expect("incidents store");
+            store
+                .add_ai_generation(&inferra_storage::StoredAiGeneration {
+                    generation_id: "g-old".into(),
+                    scope_key: "overview".into(),
+                    focus: "incidents".into(),
+                    mode: "ask".into(),
+                    question: "q".into(),
+                    response: serde_json::json!({}),
+                    bundle_hash: "h".into(),
+                    used_ai: false,
+                    provider: serde_json::json!({}),
+                    created_at: now_iso(),
+                })
+                .expect("insert ai generation");
+        }
+        backdate_incidents_row(
+            state.paths.as_ref(),
+            "ai_generations",
+            "created_at",
+            "g-old",
+            100,
+        );
+
+        assert_eq!(count_rows(state.paths.as_ref(), "events", "events"), 2);
+        assert_eq!(
+            count_rows(state.paths.as_ref(), "ai_generations", "incidents"),
+            1
+        );
+
+        run_prune_pass(&state).await;
+
+        assert_eq!(count_rows(state.paths.as_ref(), "events", "events"), 1);
+        assert_eq!(
+            count_rows(state.paths.as_ref(), "ai_generations", "incidents"),
+            0
+        );
+        // No orphaned event_attributes.
+        let orphans: i64 = Connection::open(&state.paths.events_db)
+            .expect("open events")
+            .query_row(
+                "SELECT COUNT(*) FROM event_attributes WHERE event_id NOT IN (SELECT event_id FROM events)",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count orphan attrs");
+        assert_eq!(orphans, 0);
+
+        let meta = state.last_prune.read().await.clone();
+        let meta = meta.expect("last_prune metadata recorded");
+        assert!(
+            meta.rows_removed >= 2,
+            "rows_removed >= 2, got {}",
+            meta.rows_removed
+        );
+        assert!(!meta.at.is_empty());
+
+        // Metadata is also persisted to the incidents db for M5 retrieval.
+        let store = IncidentsStore::open(&state.paths.incidents_db)
+            .expect("open incidents")
+            .expect("incidents store");
+        let (at, rows) = store
+            .last_prune_meta()
+            .expect("read persisted meta")
+            .expect("persisted meta present");
+        assert_eq!(rows, meta.rows_removed);
+        assert_eq!(at, meta.at);
+    }
+
+    #[tokio::test]
+    async fn retention_task_runs_startup_pass_and_honors_shutdown() {
+        let state = test_state("retention-startup-shutdown", false);
+        initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
+            .expect("initialize dbs");
+        insert_test_event(state.paths.as_ref(), "e-startup-old", "old event");
+        backdate_events_inserted_at(state.paths.as_ref(), "e-startup-old", 100);
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(retention_task(state.clone(), shutdown_rx));
+
+        // The startup pass runs immediately; poll until the expired row is gone AND the
+        // last-prune metadata is recorded (the metadata is set just after the DB delete,
+        // on the retention task, so it can briefly lag the row-count drop).
+        let mut ready = false;
+        for _ in 0..40 {
+            if count_rows(state.paths.as_ref(), "events", "events") == 0
+                && state.last_prune.read().await.is_some()
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ready, "startup prune pass did not complete in time");
+        assert_eq!(count_rows(state.paths.as_ref(), "events", "events"), 0);
+
+        // Sending the shutdown signal must let the task complete promptly.
+        shutdown_tx.send(true).expect("send shutdown");
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("retention task shut down promptly")
+            .expect("task join ok");
+    }
+
+    #[tokio::test]
+    async fn retention_task_fires_repeatedly_on_interval() {
+        let state = test_state("retention-repeated-interval", false);
+        initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
+            .expect("initialize dbs");
+        // Short interval so a second pass fires within the test window.
+        set_storage_config(&state, "prune_interval_seconds", 1).await;
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(retention_task(state.clone(), shutdown_rx));
+
+        // First batch: backdated row, pruned by the startup pass.
+        insert_test_event(state.paths.as_ref(), "e-batch1", "first old");
+        backdate_events_inserted_at(state.paths.as_ref(), "e-batch1", 100);
+        for _ in 0..40 {
+            if count_rows(state.paths.as_ref(), "events", "events") == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(count_rows(state.paths.as_ref(), "events", "events"), 0);
+
+        // Second batch added after startup; must be pruned by a later interval pass.
+        insert_test_event(state.paths.as_ref(), "e-batch2", "second old");
+        backdate_events_inserted_at(state.paths.as_ref(), "e-batch2", 100);
+        let mut pruned = false;
+        for _ in 0..50 {
+            if count_rows(state.paths.as_ref(), "events", "events") == 0 {
+                pruned = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(
+            pruned,
+            "second backdated batch pruned by a repeated interval pass"
+        );
+
+        shutdown_tx.send(true).expect("send shutdown");
+        tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("retention task shut down promptly")
+            .expect("task join ok");
     }
 
     #[tokio::test]
