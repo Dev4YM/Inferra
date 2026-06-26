@@ -2494,3 +2494,127 @@ fn build_adaptive_learning_history_entries_tracks_score_and_rank_movement() {
         .map(|value| (value - 0.17).abs() < 0.0001)
         .unwrap_or(false));
 }
+
+#[test]
+fn write_json_file_is_atomic_under_concurrent_readers() {
+    // Regression test for the config-file read race (m1-config-file-read-race):
+    // `write_json_file` must never leave a reader observing a truncated/empty
+    // file. The old implementation called `std::fs::write` (truncate-then-write)
+    // so a concurrent `load_json_file` could read an empty file and fail with
+    // "EOF while parsing a value at line 1 column 0". The atomic temp+rename
+    // implementation must let any number of concurrent readers see only
+    // complete, parseable contents.
+    let root = temp_dir("atomic-write");
+    fs::create_dir_all(&root).expect("create temp dir");
+    let path = root.join("calibration.json");
+    let model = CalibrationModel {
+        schema_version: 1,
+        last_updated: Some("2026-05-08T10:00:00Z".into()),
+        total_feedback_count: 7,
+        overall_accuracy: 0.42,
+        staleness_status: "fresh".into(),
+        buckets: default_calibration_buckets(5),
+        processed_feedback_ids: vec!["fb-1".into()],
+    };
+    write_json_file(&path, &model).expect("seed write");
+
+    let iterations = 400;
+    let path_cloned = path.clone();
+    let writer = std::thread::spawn(move || {
+        for i in 0..iterations {
+            let mut next = model.clone();
+            next.total_feedback_count = i;
+            write_json_file(&path_cloned, &next).expect("atomic write");
+        }
+    });
+
+    let readers: Vec<_> = (0..6)
+        .map(|_| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let mut errors = 0usize;
+                for _ in 0..iterations {
+                    match load_json_file::<CalibrationModel>(&path) {
+                        Ok(Some(_)) | Ok(None) => {}
+                        Err(error) => {
+                            errors += 1;
+                            eprintln!("reader parse error: {error}");
+                        }
+                    }
+                }
+                errors
+            })
+        })
+        .collect();
+
+    writer.join().expect("writer panicked");
+    let total_errors: usize = readers
+        .into_iter()
+        .map(|handle| handle.join().expect("reader panicked"))
+        .sum();
+    assert_eq!(
+        total_errors, 0,
+        "concurrent readers observed a truncated/unparseable calibration.json"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn cached_json_load_serves_concurrent_readers_without_parse_errors() {
+    // Regression test for the in-memory RwLock cache: under sustained parallel
+    // load the cached calibration/scoring loads must never return a parse error
+    // and must always yield a complete model. Exercises both the cold-cache
+    // first load and the warm-cache fast path under concurrency.
+    let root = temp_dir("cached-load");
+    fs::create_dir_all(&root).expect("create temp dir");
+    let path = root.join("scoring_weights.json");
+    let model = LearnedScoringWeights {
+        schema_version: 1,
+        last_updated: Some("2026-05-08T10:00:00Z".into()),
+        default_weights: scoring_weight_defaults(),
+        effective_weights: scoring_weight_defaults(),
+        processed_feedback_ids: vec!["fb-1".into()],
+        audit: Vec::new(),
+    };
+    write_json_file_cached(&path, &model).expect("seed cached write");
+
+    let iterations = 300;
+    let path_cloned = path.clone();
+    let writer = std::thread::spawn(move || {
+        for i in 0..iterations {
+            let mut next = model.clone();
+            next.schema_version = i + 1;
+            write_json_file_cached(&path_cloned, &next).expect("cached write");
+        }
+    });
+
+    let readers: Vec<_> = (0..8)
+        .map(|_| {
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let mut errors = 0usize;
+                for _ in 0..iterations {
+                    match load_json_file_cached::<LearnedScoringWeights>(&path) {
+                        Ok(Some(_)) | Ok(None) => {}
+                        Err(error) => {
+                            errors += 1;
+                            eprintln!("cached reader error: {error}");
+                        }
+                    }
+                }
+                errors
+            })
+        })
+        .collect();
+
+    writer.join().expect("writer panicked");
+    let total_errors: usize = readers
+        .into_iter()
+        .map(|handle| handle.join().expect("reader panicked"))
+        .sum();
+    assert_eq!(
+        total_errors, 0,
+        "cached concurrent readers returned parse errors"
+    );
+    let _ = fs::remove_dir_all(&root);
+}

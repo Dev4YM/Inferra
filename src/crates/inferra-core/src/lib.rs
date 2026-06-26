@@ -4129,18 +4129,16 @@ fn sync_learning_artifacts(
     let calibration_path = calibration_persistence_path(config, incidents_db);
     let weights_path = scoring_weights_persistence_path(config, incidents_db);
     let events = EventsStore::open(events_db)?;
-    let mut calibration =
-        load_json_file::<CalibrationModel>(&calibration_path)?.unwrap_or_else(|| {
-            CalibrationModel {
-                buckets: default_calibration_buckets(calibration_bucket_count(config)),
-                ..Default::default()
-            }
+    let mut calibration = load_json_file_cached::<CalibrationModel>(&calibration_path)?
+        .unwrap_or_else(|| CalibrationModel {
+            buckets: default_calibration_buckets(calibration_bucket_count(config)),
+            ..Default::default()
         });
     if calibration.buckets.is_empty() {
         calibration.buckets = default_calibration_buckets(calibration_bucket_count(config));
     }
-    let mut weights =
-        load_json_file::<LearnedScoringWeights>(&weights_path)?.unwrap_or_else(|| {
+    let mut weights = load_json_file_cached::<LearnedScoringWeights>(&weights_path)?
+        .unwrap_or_else(|| {
             let defaults = scoring_weight_defaults();
             LearnedScoringWeights {
                 default_weights: defaults.clone(),
@@ -4193,8 +4191,8 @@ fn sync_learning_artifacts(
         }
     }
     calibration.staleness_status = calibration_staleness_status(config, &calibration);
-    write_json_file(&calibration_path, &calibration)?;
-    write_json_file(&weights_path, &weights)?;
+    write_json_file_cached(&calibration_path, &calibration)?;
+    write_json_file_cached(&weights_path, &weights)?;
     incidents.replace_adaptive_learning_model(&stored_adaptive_learning_model(&adaptive))?;
     Ok(LearningArtifacts {
         calibration,
@@ -6267,8 +6265,131 @@ where
             .map_err(|error| anyhow::anyhow!("create {}: {error}", parent.display()))?;
     }
     let raw = serde_json::to_string_pretty(value)?;
-    std::fs::write(path, raw)
-        .map_err(|error| anyhow::anyhow!("write {}: {error}", path.display()))?;
+    // Atomic write: serialize to a temp file in the same directory, then rename
+    // over the target. `std::fs::rename` atomically replaces an existing file
+    // when source and destination live on the same volume, so a concurrent
+    // reader can never observe a truncated/partially-written file (the root
+    // cause of the intermittent "EOF while parsing a value at line 1 column 0"
+    // 500s on calibration.json / scoring_weights.json under parallel load).
+    write_bytes_atomic(path, raw.as_bytes())
+}
+
+/// Per-write atomic counter so concurrent writers in the same process never
+/// collide on the same temp filename.
+static ATOMIC_WRITE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&parent)
+        .map_err(|error| anyhow::anyhow!("create {}: {error}", parent.display()))?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("config");
+    let seq = ATOMIC_WRITE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut tmp_name = format!(".{stem}.{pid}.{seq}.tmp");
+    if let Some(ext) = path.extension().and_then(|s| s.to_str()) {
+        tmp_name.push('.');
+        tmp_name.push_str(ext);
+    }
+    let tmp_path = parent.join(tmp_name);
+    std::fs::write(&tmp_path, bytes)
+        .map_err(|error| anyhow::anyhow!("write {}: {error}", tmp_path.display()))?;
+    if let Err(error) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(anyhow::anyhow!(
+            "rename {} -> {}: {error}",
+            tmp_path.display(),
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Process-global in-memory cache of parsed calibration / scoring_weights
+/// models, keyed by their resolved file path. The calibration and scoring
+/// weights files are read+parsed on every request that exercises the scoring
+/// path (`GET /api/overview`, `POST /v1/logs`, ...). Under parallel load that
+/// means many concurrent readers all open and parse the same small JSON files
+/// at once, amplifying the truncated-file race. This RwLock-backed cache gives
+/// concurrent readers a cheap in-memory fast path (read lock) so they no longer
+/// all hit the disk simultaneously; writers (`write_json_file_cached`) update
+/// the cache under a write lock alongside the atomic on-disk write.
+///
+/// A `serde_json::Value::Null` entry records "the file did not exist when first
+/// loaded" so repeated reads of an absent file stay cached and skip the stat.
+fn parsed_json_cache(
+) -> &'static std::sync::RwLock<std::collections::HashMap<PathBuf, serde_json::Value>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::RwLock<std::collections::HashMap<PathBuf, serde_json::Value>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn decode_cached_value<T>(value: &serde_json::Value) -> Result<Option<T>>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    if value.is_null() {
+        return Ok(None);
+    }
+    let typed: T = serde_json::from_value(value.clone())
+        .map_err(|error| anyhow::anyhow!("parse cached value: {error}"))?;
+    Ok(Some(typed))
+}
+
+fn load_json_file_cached<T>(path: &Path) -> Result<Option<T>>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    // Fast path: cache hit under a read lock (concurrent readers don't block
+    // each other and don't touch the disk).
+    {
+        let cache = parsed_json_cache()
+            .read()
+            .map_err(|error| anyhow::anyhow!("json cache poisoned: {error}"))?;
+        if let Some(entry) = cache.get(path) {
+            return decode_cached_value(entry);
+        }
+    }
+    // Miss: a cold cache (first load after startup, or first time for this
+    // resolved path). Read from disk and populate the cache under a write lock.
+    // The on-disk write is atomic (see `write_json_file`), so even if a writer
+    // is mid-flight the bytes we read are always a complete, parseable file.
+    let mut cache = parsed_json_cache()
+        .write()
+        .map_err(|error| anyhow::anyhow!("json cache poisoned: {error}"))?;
+    // Double-check after acquiring the write lock: another thread may have
+    // populated the entry while we were waiting.
+    if let Some(entry) = cache.get(path) {
+        return decode_cached_value(entry);
+    }
+    let value = if path.exists() {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|error| anyhow::anyhow!("read {}: {error}", path.display()))?;
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .map_err(|error| anyhow::anyhow!("parse {}: {error}", path.display()))?
+    } else {
+        serde_json::Value::Null
+    };
+    cache.insert(path.to_path_buf(), value.clone());
+    decode_cached_value(&value)
+}
+
+fn write_json_file_cached<T>(path: &Path, value: &T) -> Result<()>
+where
+    T: Serialize,
+{
+    let json_value = serde_json::to_value(value)?;
+    write_json_file(path, &json_value)?;
+    let mut cache = parsed_json_cache()
+        .write()
+        .map_err(|error| anyhow::anyhow!("json cache poisoned: {error}"))?;
+    cache.insert(path.to_path_buf(), json_value);
     Ok(())
 }
 

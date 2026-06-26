@@ -7534,6 +7534,62 @@ redact_raw_logs = true
             .is_some());
     }
 
+    #[tokio::test]
+    async fn parallel_overview_load_never_returns_calibration_parse_500() {
+        // Regression test for m1-config-file-read-race: the scoring/calibration
+        // path exercised by GET /api/overview reads+writes calibration.json and
+        // scoring_weights.json. Before the atomic-write + RwLock cache fix,
+        // concurrent overview requests could observe a truncated file and fail
+        // with a 500 ("EOF while parsing a value at line 1 column 0" /
+        // "parse <data_dir>/calibration.json"). Spawn N concurrent requests and
+        // assert zero such parse-error 500s.
+        //
+        // Note: unrelated SQLite concurrency 500s ("upsert inference graph
+        // snapshot" / "database is locked") are owned by the separate storage
+        // concurrency hardening feature and are intentionally NOT flagged here.
+        let state = seeded_test_state("parallel-overview", false);
+        let app = app_router(state);
+        let concurrency = 16;
+        let rounds = 4;
+        let mut join_set = tokio::task::JoinSet::new();
+        for _ in 0..concurrency {
+            let app = app.clone();
+            join_set.spawn(async move {
+                let mut parse_failures = Vec::new();
+                for _ in 0..rounds {
+                    let (status, body) =
+                        request_json(app.clone(), "GET", "/api/overview", None).await;
+                    if status == StatusCode::INTERNAL_SERVER_ERROR {
+                        let text = body
+                            .get("text")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("")
+                            .to_lowercase();
+                        // Only the config-file parse race is in scope. A
+                        // truncated calibration.json/scoring_weights.json
+                        // surfaces as "parse <path>" / "eof while parsing".
+                        if text.contains("calibration.json")
+                            || text.contains("scoring_weights.json")
+                            || text.contains("eof while parsing")
+                        {
+                            parse_failures.push(format!("500 body: {body}"));
+                        }
+                    }
+                }
+                parse_failures
+            });
+        }
+        let mut all_failures = Vec::new();
+        while let Some(result) = join_set.join_next().await {
+            let failures = result.expect("overview task panicked");
+            all_failures.extend(failures);
+        }
+        assert!(
+            all_failures.is_empty(),
+            "parallel /api/overview returned calibration/scoring parse-error 500s: {all_failures:?}"
+        );
+    }
+
     #[test]
     fn workspace_trace_summary_enrichment_uses_project_service_mapping() {
         let state = seeded_test_state("workspace-trace-summary", false);
