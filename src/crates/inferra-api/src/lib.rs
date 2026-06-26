@@ -428,6 +428,9 @@ where
     // Apply the config-driven SQLite busy_timeout to every connection opened via
     // the centralized storage helper (concurrency hardening, architecture 3.2).
     set_busy_timeout_ms(storage_busy_timeout_ms(&merged));
+    // Initialize the database schema once at startup (architecture 3.4) so request
+    // handlers can assume the schema exists instead of re-initializing it per request.
+    initialize_databases(&paths.events_db, &paths.incidents_db)?;
     let collectors_auto_start = merged
         .get("collectors")
         .and_then(|value| value.get("auto_start"))
@@ -2965,9 +2968,8 @@ async fn api_otlp_logs(
             }
         }
     };
-    if let Err(error) = initialize_databases(&state.paths.events_db, &state.paths.incidents_db) {
-        return (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()).into_response();
-    }
+    // The schema is initialized once at startup (architecture 3.4); this handler
+    // assumes it already exists and ingests directly without re-initializing.
     let ingest_result = match state
         .collectors
         .ingest_otlp_logs_json(
@@ -8242,7 +8244,13 @@ roots = ["{}"]
     async fn otlp_logs_protobuf_ingest_returns_partial_success() {
         use prost::Message;
 
-        let app = app_router(test_state("otlp-proto", false));
+        let state = test_state("otlp-proto", false);
+        // The schema is initialized once at startup (architecture 3.4); the handler
+        // assumes it exists, so tests must set it up rather than rely on a per-request
+        // re-init.
+        initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
+            .expect("initialize schema at startup");
+        let app = app_router(state);
         let trace_id = [
             0xca, 0xfe, 0xba, 0xbe, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99,
             0x00, 0xaa,
@@ -8364,7 +8372,13 @@ roots = ["{}"]
 
     #[tokio::test]
     async fn otlp_logs_json_ingest_returns_partial_success() {
-        let app = app_router(test_state("otlp-json-api", false));
+        let state = test_state("otlp-json-api", false);
+        // The schema is initialized once at startup (architecture 3.4); the handler
+        // assumes it exists, so tests must set it up rather than rely on a per-request
+        // re-init.
+        initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
+            .expect("initialize schema at startup");
+        let app = app_router(state);
         let tid = "cafebabe0011223344556677889900aa";
         let payload = json!({
             "resourceLogs": [{
@@ -8392,6 +8406,56 @@ roots = ["{}"]
         assert!(arr.iter().any(|e| {
             e.get("message").and_then(|m| m.as_str()) == Some("otlp json ingest probe")
         }));
+    }
+
+    #[tokio::test]
+    async fn otlp_logs_succeeds_with_schema_initialized_once() {
+        // Architecture 3.4: the schema is initialized once (at startup) and the
+        // /v1/logs handler assumes it already exists. Repeated posts against a
+        // schema initialized only once must each succeed with a consistent shape
+        // and accumulate distinct records (no per-request re-init, no 500).
+        let state = test_state("otlp-schema-init", false);
+        initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
+            .expect("initialize schema once at startup");
+        let app = app_router(state);
+        let tid = "deadbeef0011223344556677889900ee";
+        let mut last_body = JsonValue::Null;
+        for i in 0..5 {
+            let payload = json!({
+                "resourceLogs": [{
+                    "resource": {
+                        "attributes": [{"key": "service.name", "value": {"stringValue": "otlp-repeats"}}]
+                    },
+                    "scopeLogs": [{
+                        "logRecords": [{
+                            "timeUnixNano": "1715689200000000000",
+                            "severityNumber": 9,
+                            "body": {"stringValue": format!("otlp repeat probe {i}")},
+                            "traceId": tid
+                        }]
+                    }]
+                }]
+            });
+            let (status, body) = post_json(app.clone(), "/v1/logs", payload, None).await;
+            assert_eq!(status, StatusCode::OK, "{body:?}");
+            assert_eq!(
+                body["partialSuccess"]["rejectedLogRecords"],
+                JsonValue::Number(0.into())
+            );
+            last_body = body;
+        }
+        // Consistent successful partialSuccess shape across all repeats.
+        assert!(last_body["partialSuccess"]["errorMessage"].is_string());
+        let events = get_json(app, "/api/events?limit=50").await;
+        let arr = events["events"].as_array().expect("events");
+        for i in 0..5 {
+            let msg = format!("otlp repeat probe {i}");
+            assert!(
+                arr.iter()
+                    .any(|e| e.get("message").and_then(|m| m.as_str()) == Some(&msg)),
+                "expected ingested record for {msg}"
+            );
+        }
     }
 
     #[tokio::test]
