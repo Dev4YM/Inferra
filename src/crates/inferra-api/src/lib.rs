@@ -382,6 +382,44 @@ pub async fn serve(paths: Paths, ui_dist: PathBuf) -> Result<()> {
     serve_with_shutdown(paths, ui_dist, std::future::pending::<()>()).await
 }
 
+/// Resolve `host:port` to a concrete `SocketAddr`, preserving the configured
+/// bind host (loopback by default) so network exposure is unchanged.
+fn resolve_bind_addr(host: &str, port: u16) -> Result<std::net::SocketAddr> {
+    use std::net::ToSocketAddrs;
+    let addr = (host, port)
+        .to_socket_addrs()
+        .with_context(|| format!("resolve bind address {host}:{port}"))?
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("no addresses resolved for {host}:{port}"))?;
+    Ok(addr)
+}
+
+/// Create a listening `socket2::Socket` with `SO_REUSEADDR` enabled so the
+/// configured port can be rebound immediately after an unclean shutdown
+/// (architecture: bind with address reuse). Binds only to the resolved
+/// `addr` (the configured host), never broadening network exposure.
+/// `SO_REUSEADDR` must be set before `bind` to take effect.
+fn reuseaddr_socket(addr: std::net::SocketAddr) -> Result<socket2::Socket> {
+    let domain = socket2::Domain::for_address(addr);
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
+    socket.set_reuse_address(true)?;
+    socket.bind(&socket2::SockAddr::from(addr))?;
+    socket.listen(1024)?;
+    Ok(socket)
+}
+
+/// Build a non-blocking `tokio::net::TcpListener` bound to `host:port` with
+/// `SO_REUSEADDR` enabled. Lets a fresh server reclaim its configured port
+/// even if a previous (force-killed) instance left an orphaned LISTEN socket
+/// owned by a dead PID.
+fn build_reuse_listener(host: &str, port: u16) -> Result<tokio::net::TcpListener> {
+    let addr = resolve_bind_addr(host, port)?;
+    let socket = reuseaddr_socket(addr)?;
+    socket.set_nonblocking(true)?;
+    let std_listener = std::net::TcpListener::from(socket);
+    Ok(tokio::net::TcpListener::from_std(std_listener)?)
+}
+
 pub async fn serve_with_shutdown<F>(paths: Paths, ui_dist: PathBuf, shutdown: F) -> Result<()>
 where
     F: Future<Output = ()> + Send + 'static,
@@ -449,7 +487,7 @@ where
     let app = middleware::apply_http_middleware(state.clone(), app_router(state.clone()));
 
     let addr = format!("{host}:{port}");
-    let listener = tokio::net::TcpListener::bind(&addr).await?;
+    let listener = build_reuse_listener(&host, port)?;
     tracing::info!("inferra Rust runtime listening on http://{addr}");
     let serve_result = axum::serve(
         listener,
@@ -6931,6 +6969,80 @@ redact_raw_logs = true
             axum::serve(listener, app).await.expect("serve mock ollama");
         });
         format!("http://{}", addr)
+    }
+
+    #[test]
+    fn reuseaddr_socket_enables_so_reuseaddr() {
+        // SO_REUSEADDR must be enabled so a fresh server can reclaim its port
+        // after an unclean shutdown leaves an orphaned LISTEN socket (dead PID).
+        let addr: std::net::SocketAddr = "127.0.0.1:0".parse().expect("parse loopback addr");
+        let socket = reuseaddr_socket(addr).expect("create reuseaddr socket");
+        assert!(
+            socket.reuse_address().expect("query SO_REUSEADDR"),
+            "SO_REUSEADDR must be set before bind"
+        );
+        let bound = socket
+            .local_addr()
+            .expect("socket local addr")
+            .as_socket()
+            .expect("decoded socket addr");
+        assert_eq!(
+            bound.ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            "must bind only to the configured loopback host"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reuseaddr_allows_rebind_to_port_held_by_reuseaddr_listener() {
+        // On Windows, SO_REUSEADDR lets a second listener bind to a port
+        // already held by another SO_REUSEADDR listener. This is the
+        // restart-after-crash guarantee: a fresh server (reuseaddr) reclaims
+        // its configured port even while an orphaned reuseaddr LISTEN socket
+        // from a force-killed previous instance lingers in the kernel (the
+        // documented dev/test port-orphaning failure mode).
+        let first = reuseaddr_socket("127.0.0.1:0".parse().expect("parse loopback addr"))
+            .expect("first reuseaddr listener");
+        let port = first
+            .local_addr()
+            .expect("first local addr")
+            .as_socket()
+            .expect("decoded addr")
+            .port();
+        let same_port: std::net::SocketAddr = format!("127.0.0.1:{port}")
+            .parse()
+            .expect("parse same-port addr");
+        // Second reuseaddr bind to the SAME port must succeed (no WSAEACCES /
+        // WSAEADDRINUSE) because both listeners have SO_REUSEADDR set.
+        let second = reuseaddr_socket(same_port)
+            .expect("rebind same port with reuseaddr while held by reuseaddr listener");
+        assert_eq!(
+            second
+                .local_addr()
+                .expect("second local addr")
+                .as_socket()
+                .expect("decoded addr")
+                .port(),
+            port,
+            "second listener must bind to the same port"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_reuse_listener_binds_only_to_configured_host() {
+        // The tokio listener produced by the reuseaddr path must bind to the
+        // configured host (loopback), not 0.0.0.0, so network exposure is
+        // unchanged from the prior tokio::net::TcpListener::bind.
+        let listener = build_reuse_listener("127.0.0.1", 0)
+            .expect("build reuse listener on loopback ephemeral port");
+        let local = listener.local_addr().expect("listener local addr");
+        assert_eq!(
+            local.ip(),
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            "listener must bind only to the configured loopback host"
+        );
+        assert_ne!(local.port(), 0, "OS must assign an ephemeral port");
     }
 
     #[tokio::test]
