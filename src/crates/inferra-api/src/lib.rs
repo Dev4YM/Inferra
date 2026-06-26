@@ -3062,18 +3062,35 @@ async fn workspace_snapshot_from_disk(
 fn spawn_workspace_refresh_if_needed(state: &AppState, config: &TomlValue) {
     let state = state.clone();
     let config = config.clone();
-    tokio::spawn(async move {
-        let guard = state.workspace_refresh.lock().await;
+    // Run the fire-and-forget cache refresh on a detached OS thread with its
+    // own lightweight current-thread tokio runtime, so the caller's runtime
+    // never tracks the task and drops cleanly on test/serve shutdown. A
+    // still-running WalkDir scan would otherwise keep a `tokio::spawn`ed task
+    // alive, and tokio Runtime::drop blocks until all spawned tasks complete,
+    // hanging the cargo test runner at exit. The detached thread is killed by
+    // the OS when the process exits. Caching/dedup semantics (mutex guard,
+    // cache freshness check, refresh_workspace_scan_cache call) are preserved.
+    std::thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
         {
-            let cache = state.scanner_cache.read().await;
-            if let Some(cached) = cache.workspace.as_ref() {
-                if workspace_cache_is_fresh(cached) {
-                    return;
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        runtime.block_on(async move {
+            let guard = state.workspace_refresh.lock().await;
+            {
+                let cache = state.scanner_cache.read().await;
+                if let Some(cached) = cache.workspace.as_ref() {
+                    if workspace_cache_is_fresh(cached) {
+                        return;
+                    }
                 }
             }
-        }
-        let _ = refresh_workspace_scan_cache(&state, &config).await;
-        drop(guard);
+            let _ = refresh_workspace_scan_cache(&state, &config).await;
+            drop(guard);
+        });
     });
 }
 
@@ -7383,6 +7400,27 @@ redact_raw_logs = true
             Some("rust")
         );
         std::env::remove_var(env_name);
+    }
+
+    #[test]
+    fn spawn_workspace_refresh_does_not_require_caller_tokio_runtime() {
+        // The fire-and-forget workspace cache refresh must NOT register a
+        // tracked task on the caller's tokio runtime. With the old
+        // `tokio::spawn` implementation, calling this from a plain sync
+        // context panicked ("there is no reactor running on this thread"),
+        // and a still-running WalkDir scan would block Runtime::drop on
+        // shutdown, hanging the cargo test runner at exit. The detached
+        // implementation runs on its own lightweight current-thread runtime
+        // inside a std::thread::spawn, so it can be invoked with no ambient
+        // runtime and never tracks a task on the caller's runtime.
+        let state = seeded_test_state("ws-refresh-detach", false);
+        let config = state.config.blocking_read().clone();
+        // Must not panic when no tokio runtime is present on this thread.
+        spawn_workspace_refresh_if_needed(&state, &config);
+        // The detached thread holds its own runtime; the caller has none to
+        // block on, so dropping the state handle completes immediately. The
+        // background refresh is killed by the OS when the process exits.
+        drop(state);
     }
 
     #[tokio::test]
