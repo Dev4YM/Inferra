@@ -5,7 +5,6 @@ use anyhow::{bail, Context, Result};
 use dialoguer::{Confirm, Input};
 use inferra_collectors::configured_collectors;
 use inferra_config::{apply_config_put, load_merged_config, server_listen, write_config};
-use inferra_core::build_overview;
 use serde_json::{json, Value as JsonValue};
 
 use crate::cli::{CollectorAction, ConfigAction, RuntimeAction, ServiceAction};
@@ -251,7 +250,7 @@ async fn collect_runtime_payload(ctx: &AppContext) -> Result<JsonValue> {
     let (bind_host, port) = server_listen(&config)?;
     let dashboard_url = format!("{}/", local_base_url(&bind_host, port));
     let health = ctx
-        .api_request(reqwest::Method::GET, "/api/health", None)
+        .api_probe(reqwest::Method::GET, "/api/health", None)
         .await
         .ok();
     let reachable = health.is_some();
@@ -1040,23 +1039,8 @@ fn run_service_repair(ctx: &AppContext) -> Result<()> {
     }
 }
 
-async fn collect_status_payload(ctx: &AppContext) -> Result<JsonValue> {
-    let paths = ctx.paths()?;
-    let config = load_merged_config(&paths.config_path)?;
-    let (bind_host, port) = server_listen(&config)?;
-    let dashboard_url = local_base_url(&bind_host, port);
-    let health = ctx
-        .api_request(reqwest::Method::GET, "/api/health", None)
-        .await
-        .ok();
-    let overview = match ctx
-        .api_request(reqwest::Method::GET, "/api/overview", None)
-        .await
-    {
-        Ok(payload) => Some(payload),
-        Err(_) => serde_json::to_value(build_overview(&config, &paths)?).ok(),
-    };
-    let service = match query_supervisor_status() {
+fn supervisor_json(status_result: Result<SupervisorStatus>) -> JsonValue {
+    match status_result {
         Ok(status) => json!({
             "manager": status.kind,
             "manager_label": status.manager_label(),
@@ -1075,7 +1059,44 @@ async fn collect_status_payload(ctx: &AppContext) -> Result<JsonValue> {
             "startup": JsonValue::Null,
             "error": error.to_string(),
         }),
+    }
+}
+
+async fn collect_status_payload(ctx: &AppContext) -> Result<JsonValue> {
+    let paths = ctx.paths()?;
+    let config = load_merged_config(&paths.config_path)?;
+    let (bind_host, port) = server_listen(&config)?;
+    let dashboard_url = local_base_url(&bind_host, port);
+    // Probe health + overview and the (independent) supervisor status query
+    // concurrently, each bounded so an unresponsive instance can't hang the
+    // landing/status payload. The HTTP probes use a short timeout; the supervisor
+    // query runs on the blocking pool so it overlaps the probes instead of
+    // adding its latency after them.
+    let (health, overview_api, service_task) = tokio::join!(
+        ctx.api_probe(reqwest::Method::GET, "/api/health", None),
+        ctx.api_probe(reqwest::Method::GET, "/api/overview", None),
+        tokio::task::spawn_blocking(query_supervisor_status),
+    );
+    let health = health.ok();
+    let service = match service_task {
+        Ok(inner) => supervisor_json(inner),
+        Err(_) => json!({
+            "supported": false,
+            "installed": false,
+            "state": JsonValue::Null,
+            "startup": JsonValue::Null,
+            "error": "supervisor status query failed".to_string(),
+        }),
     };
+    // When the overview probe fails (server unreachable) we deliberately do NOT
+    // fall back to a local `build_overview`. That rebuild performs a workspace
+    // scan and probes the local container runtime (`docker ps`), which (a) can
+    // take a long time when the config lives under a huge directory and (b)
+    // spawns a grandchild process that inherits the CLI's stdout pipe, keeping a
+    // piped caller (e.g. the root_command test's `Command::output()`) stuck on
+    // EOF. The status/landing payload's job is to report reachability + service
+    // state promptly; a full local overview is not worth hanging the probe.
+    let overview = overview_api.ok();
     let dashboard = overview
         .as_ref()
         .and_then(|payload| payload.get("dashboard"))
