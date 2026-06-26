@@ -1021,8 +1021,6 @@ async fn api_trace_timeline(
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
     let trace_id = normalize_w3c_trace_id_for_api(&trace_id)?;
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cfg = state.config.read().await.clone();
     let retention = storage_retention_hours(&cfg);
     let limit = params
@@ -1086,7 +1084,6 @@ async fn api_incident_detail(
     let paths = state.paths.clone();
     let incident_id_for_task = incident_id.clone();
     let response = tokio::task::spawn_blocking(move || -> Result<IncidentDetailResponse> {
-        initialize_databases(&paths.events_db, &paths.incidents_db)?;
         let incidents = IncidentsStore::open(&paths.incidents_db)?
             .ok_or_else(|| anyhow::anyhow!("Incident store not found"))?;
         let events = EventsStore::open(&paths.events_db)?
@@ -1161,8 +1158,6 @@ async fn api_incident_logs(
     AxumPath(incident_id): AxumPath<String>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cfg = state.config.read().await.clone();
     let retention = storage_retention_hours(&cfg);
     let log_fts_enabled = observability_logs_fts_enabled(&cfg);
@@ -1293,8 +1288,6 @@ async fn api_incident_feedback(
     AxumPath(incident_id): AxumPath<String>,
     Json(payload): Json<JsonValue>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cfg = state.config.read().await.clone();
     let store = IncidentsStore::open(&state.paths.incidents_db)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -1377,8 +1370,6 @@ async fn api_incident_feedback(
 async fn api_adaptive_learning(
     State(state): State<AppState>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cfg = state.config.read().await.clone();
     let payload = adaptive_learning_summary(&cfg, state.paths.as_ref())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1389,8 +1380,6 @@ async fn api_adaptive_learning_audit(
     State(state): State<AppState>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cfg = state.config.read().await.clone();
     let limit = params
         .get("limit")
@@ -1434,8 +1423,6 @@ async fn api_adaptive_learning_history(
     State(state): State<AppState>,
     Query(params): Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cfg = state.config.read().await.clone();
     let limit = params
         .get("limit")
@@ -1478,8 +1465,6 @@ async fn api_adaptive_learning_history(
 async fn api_adaptive_learning_review(
     State(state): State<AppState>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cfg = state.config.read().await.clone();
     let payload = adaptive_learning_review_summary(&cfg, state.paths.as_ref())
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -1491,8 +1476,6 @@ async fn api_adaptive_learning_review_action(
     AxumPath((artifact_kind, artifact_id)): AxumPath<(String, String)>,
     Json(payload): Json<JsonValue>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cfg = state.config.read().await.clone();
     let decision = payload
         .get("decision")
@@ -1522,8 +1505,6 @@ async fn api_adaptive_learning_save_view(
     State(state): State<AppState>,
     Json(payload): Json<JsonValue>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cfg = state.config.read().await.clone();
     let draft = parse_adaptive_review_view_draft(&payload)?;
     let response = adaptive_learning_save_review_view(&cfg, state.paths.as_ref(), &draft)
@@ -1535,8 +1516,6 @@ async fn api_adaptive_learning_delete_view(
     State(state): State<AppState>,
     AxumPath(view_id): AxumPath<String>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cfg = state.config.read().await.clone();
     let response = adaptive_learning_delete_review_view(&cfg, state.paths.as_ref(), &view_id)
         .map_err(classify_adaptive_learning_error)?;
@@ -1547,8 +1526,6 @@ async fn api_adaptive_learning_use_view(
     State(state): State<AppState>,
     AxumPath(view_id): AxumPath<String>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cfg = state.config.read().await.clone();
     let response = adaptive_learning_touch_review_view(&cfg, state.paths.as_ref(), &view_id)
         .map_err(classify_adaptive_learning_error)?;
@@ -1559,8 +1536,6 @@ async fn api_adaptive_learning_bulk_review_action(
     State(state): State<AppState>,
     Json(payload): Json<JsonValue>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cfg = state.config.read().await.clone();
     let decision = payload
         .get("decision")
@@ -1585,8 +1560,6 @@ async fn api_adaptive_learning_action(
     AxumPath((artifact_kind, artifact_id)): AxumPath<(String, String)>,
     Json(payload): Json<JsonValue>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cfg = state.config.read().await.clone();
     let action = payload
         .get("action")
@@ -1615,8 +1588,6 @@ async fn api_adaptive_learning_bulk_state_action(
     State(state): State<AppState>,
     Json(payload): Json<JsonValue>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cfg = state.config.read().await.clone();
     let action = payload
         .get("action")
@@ -2035,8 +2006,6 @@ async fn api_ai_generations(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let store = IncidentsStore::open(&state.paths.incidents_db)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "incidents database missing".into()))?;
@@ -2298,8 +2267,6 @@ async fn api_ai_context_get(
                 "scope query parameter is required".into(),
             )
         })?;
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let store = IncidentsStore::open(&state.paths.incidents_db)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "incidents database missing".into()))?;
@@ -2326,8 +2293,6 @@ async fn api_ai_context_put(
         .and_then(|b| b.as_str())
         .unwrap_or("")
         .to_string();
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let store = IncidentsStore::open(&state.paths.incidents_db)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| (StatusCode::NOT_FOUND, "incidents database missing".into()))?;
@@ -4006,7 +3971,6 @@ fn persist_investigation_artifacts(
     bundle: &JsonValue,
     response: &JsonValue,
 ) -> Result<Option<JsonValue>> {
-    initialize_databases(&paths.events_db, &paths.incidents_db)?;
     let Some(incident_id) = investigation_incident_id(bundle) else {
         return Ok(None);
     };
@@ -4314,7 +4278,6 @@ fn persist_ui_snapshot(
     source: &str,
     interval_seconds: Option<u64>,
 ) -> Result<()> {
-    initialize_databases(&paths.events_db, &paths.incidents_db)?;
     if let Some(store) = IncidentsStore::open(&paths.incidents_db)? {
         store.upsert_ui_snapshot(
             data_type,
@@ -4335,7 +4298,6 @@ fn persist_ai_generation(
     bundle: &JsonValue,
     response: &JsonValue,
 ) -> Result<StoredAiGeneration> {
-    initialize_databases(&paths.events_db, &paths.incidents_db)?;
     let Some(store) = IncidentsStore::open(&paths.incidents_db)? else {
         return Ok(StoredAiGeneration {
             generation_id: artifact_id(
@@ -4436,7 +4398,6 @@ fn ai_generation_metadata_json(generation: &StoredAiGeneration) -> JsonValue {
 }
 
 fn load_saved_ai_generation(paths: &Paths, scope_key: &str) -> Result<Option<JsonValue>> {
-    initialize_databases(&paths.events_db, &paths.incidents_db)?;
     let Some(store) = IncidentsStore::open(&paths.incidents_db)? else {
         return Ok(None);
     };
@@ -4444,7 +4405,6 @@ fn load_saved_ai_generation(paths: &Paths, scope_key: &str) -> Result<Option<Jso
 }
 
 fn read_ui_snapshot(paths: &Paths, data_type: &str) -> Result<Option<StoredUiSnapshot>> {
-    initialize_databases(&paths.events_db, &paths.incidents_db)?;
     let Some(store) = IncidentsStore::open(&paths.incidents_db)? else {
         return Ok(None);
     };
@@ -4452,7 +4412,6 @@ fn read_ui_snapshot(paths: &Paths, data_type: &str) -> Result<Option<StoredUiSna
 }
 
 fn read_ui_snapshots(paths: &Paths) -> Result<Vec<JsonValue>> {
-    initialize_databases(&paths.events_db, &paths.incidents_db)?;
     let Some(store) = IncidentsStore::open(&paths.incidents_db)? else {
         return Ok(Vec::new());
     };
@@ -4873,7 +4832,6 @@ async fn investigation_bundle_enriched(
     mode: &str,
     monitor_seconds: u64,
 ) -> Result<JsonValue> {
-    initialize_databases(&paths.events_db, &paths.incidents_db)?;
     let mut bundle = build_investigation_bundle(paths, config, focus, question, mode)?;
     let interval_ms = ai_table_u64(
         config.get("ai").and_then(|a| a.as_table()),
@@ -5970,8 +5928,6 @@ async fn ingest_payload(
             "ingest payload exceeds configured size limit".to_string(),
         ));
     }
-    initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let ingest_result = state
         .collectors
         .ingest_app_event(
@@ -6551,47 +6507,12 @@ enabled = false
         let ts_evt2 = (now - time::Duration::minutes(2))
             .format(&fmt)
             .expect("format evt2 timestamp");
+        // Initialize the full schema once (mirrors serve_with_shutdown startup,
+        // architecture 3.4). Request handlers no longer re-initialize the schema
+        // per request, so the test harness must hand over a schema-initialized DB.
+        initialize_databases(&paths.events_db, &paths.incidents_db)
+            .expect("initialize test schema");
         let events = Connection::open(&paths.events_db).expect("open test events db");
-        events
-            .execute_batch(
-                "CREATE TABLE events (
-                    event_id TEXT PRIMARY KEY,
-                    timestamp TEXT,
-                    severity INTEGER,
-                    service_id TEXT,
-                    message TEXT,
-                    source_type TEXT,
-                    tags TEXT,
-                    trace_id TEXT,
-                    span_id TEXT,
-                    signal_kind TEXT NOT NULL DEFAULT 'log',
-                    deployment_environment TEXT,
-                    severity_text TEXT
-                );
-                DROP TRIGGER IF EXISTS events_fts_ai;
-                DROP TRIGGER IF EXISTS events_fts_au;
-                DROP TRIGGER IF EXISTS events_fts_ad;
-                CREATE VIRTUAL TABLE IF NOT EXISTS events_fts USING fts5(
-                    event_id UNINDEXED,
-                    message,
-                    tokenize = 'unicode61'
-                );
-                CREATE TRIGGER events_fts_ai AFTER INSERT ON events BEGIN
-                    INSERT INTO events_fts(event_id, message)
-                    VALUES (new.event_id, substr(new.message, 1, 8192));
-                END;
-                CREATE TRIGGER events_fts_au AFTER UPDATE ON events BEGIN
-                    INSERT INTO events_fts(events_fts, event_id, message)
-                    VALUES ('delete', old.event_id, old.message);
-                    INSERT INTO events_fts(event_id, message)
-                    VALUES (new.event_id, substr(new.message, 1, 8192));
-                END;
-                CREATE TRIGGER events_fts_ad AFTER DELETE ON events BEGIN
-                    INSERT INTO events_fts(events_fts, event_id, message)
-                    VALUES ('delete', old.event_id, old.message);
-                END;",
-            )
-            .expect("create events schema");
         events
             .execute(
                 "INSERT INTO events (event_id, timestamp, severity, service_id, message, source_type, tags, trace_id)
@@ -6642,46 +6563,6 @@ enabled = false
             .expect("seed event_attributes");
 
         let incidents = Connection::open(&paths.incidents_db).expect("open test incidents db");
-        incidents
-            .execute_batch(
-                "CREATE TABLE incidents (
-                    incident_id TEXT PRIMARY KEY,
-                    state TEXT,
-                    severity INTEGER,
-                    primary_service TEXT,
-                    affected_services TEXT,
-                    created_at TEXT,
-                    updated_at TEXT,
-                    event_count INTEGER
-                );
-                CREATE TABLE incident_events (
-                    incident_id TEXT,
-                    event_id TEXT,
-                    added_at TEXT
-                );
-                CREATE TABLE hypotheses (
-                    hypothesis_id TEXT PRIMARY KEY,
-                    incident_id TEXT,
-                    cause_type TEXT,
-                    description TEXT,
-                    total_score REAL,
-                    score_breakdown TEXT NOT NULL DEFAULT '{}',
-                    confidence_label TEXT,
-                    suggested_checks TEXT,
-                    rank INTEGER
-                );
-                CREATE TABLE incident_clusters (
-                    incident_id TEXT,
-                    cluster_id TEXT,
-                    cluster_data TEXT
-                );
-                CREATE TABLE IF NOT EXISTS ai_operator_context (
-                    scope_key TEXT PRIMARY KEY,
-                    body TEXT NOT NULL,
-                    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
-                );",
-            )
-            .expect("create incidents schema");
         incidents
             .execute(
                 "INSERT INTO incidents (incident_id, state, severity, primary_service, affected_services, created_at, updated_at, event_count)
@@ -7733,6 +7614,8 @@ redact_raw_logs = true
     #[tokio::test]
     async fn app_ingest_route_persists_native_event() {
         let state = test_state("app-ingest", false);
+        initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
+            .expect("initialize schema");
         let events_db = state.paths.events_db.clone();
         let incidents_db = state.paths.incidents_db.clone();
         let app = app_router(state);
@@ -7777,6 +7660,8 @@ redact_raw_logs = true
     #[tokio::test]
     async fn app_ingest_route_derives_trace_fields_from_traceparent() {
         let state = test_state("app-ingest-traceparent", false);
+        initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
+            .expect("initialize schema");
         let events_db = state.paths.events_db.clone();
         let app = app_router(state);
         let (status, _) = post_json(
@@ -7811,6 +7696,8 @@ redact_raw_logs = true
     #[tokio::test]
     async fn app_ingest_route_promotes_inferra_trace_keys_from_attributes() {
         let state = test_state("app-ingest-inferra-trace-id", false);
+        initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
+            .expect("initialize schema");
         let events_db = state.paths.events_db.clone();
         let app = app_router(state);
         let (status, _) = post_json(
@@ -7846,6 +7733,8 @@ redact_raw_logs = true
     #[tokio::test]
     async fn custom_app_mount_path_and_bearer_token_are_honored() {
         let state = test_state("custom-app-ingest", false);
+        initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
+            .expect("initialize schema");
         {
             let mut cfg = state.config.write().await;
             *cfg = apply_config_put(
@@ -8305,6 +8194,56 @@ roots = ["{}"]
             .await
             .expect("response");
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn request_handlers_do_not_reinitialize_schema_per_request() {
+        // Regression for m1-remove-redundant-per-request-schema-init: after
+        // serve_with_shutdown calls initialize_databases once at startup, no
+        // request handler in the serve path may re-initialize the schema per
+        // request. Observable signal: initialize_events_db backfills events_fts
+        // from events whenever events_fts is empty. A read-only handler that
+        // re-initializes the schema would therefore repopulate events_fts;
+        // after the fix events_fts stays empty.
+        let state = test_state("no-per-request-schema-reinit", false);
+        initialize_databases(&state.paths.events_db, &state.paths.incidents_db)
+            .expect("initialize schema once at startup");
+        insert_test_event(state.paths.as_ref(), "evt-trace", "trace event");
+        {
+            let conn = Connection::open(&state.paths.events_db).expect("open events");
+            conn.execute(
+                "UPDATE events SET trace_id = ?1 WHERE event_id = ?2",
+                rusqlite::params!["aabbccdd0011223344556677889900aa", "evt-trace"],
+            )
+            .expect("set trace_id");
+            conn.execute("DELETE FROM events_fts", [])
+                .expect("drain events_fts");
+            let count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM events_fts", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "events_fts should be drained before the request");
+        }
+        let app = app_router(state.clone());
+        let (status, _body) = request_json(
+            app,
+            "GET",
+            "/api/traces/aabbccdd0011223344556677889900aa",
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "trace timeline handler must succeed against a schema-initialized db"
+        );
+        let conn = Connection::open(&state.paths.events_db).expect("reopen events");
+        let fts_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM events_fts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            fts_count, 0,
+            "request handler re-initialized the schema per request (events_fts was backfilled)"
+        );
     }
 
     #[tokio::test]

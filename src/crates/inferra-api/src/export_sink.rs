@@ -15,7 +15,7 @@ use inferra_config::{
     observability_export_timeout_seconds, observability_export_url,
 };
 use inferra_contracts::{EventRow, SeverityValue};
-use inferra_storage::{initialize_databases, EventsStore};
+use inferra_storage::EventsStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use time::format_description::well_known::Rfc3339;
@@ -122,8 +122,6 @@ async fn one_tick(state: &AppState) -> anyhow::Result<()> {
         retry_initial: Duration::from_secs_f64(observability_export_retry_initial_seconds(&cfg)),
         retry_max: Duration::from_secs_f64(observability_export_retry_max_seconds(&cfg)),
     };
-
-    initialize_databases(&paths.events_db, &paths.incidents_db)?;
 
     let cursor_path = paths.data_dir.join(CURSOR_FILE);
     if !cursor_path.exists() {
