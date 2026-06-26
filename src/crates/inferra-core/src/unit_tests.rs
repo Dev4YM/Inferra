@@ -1761,6 +1761,55 @@ fn parse_container_line_extracts_runtime_container() {
 }
 
 #[test]
+fn bounded_command_output_captures_fast_output() {
+    use std::time::Duration;
+    // A command that exits almost instantly with known stdout.
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/c", "echo hello"]);
+        c
+    } else {
+        let mut c = std::process::Command::new("echo");
+        c.arg("hello");
+        c
+    };
+    let bytes = bounded_command_output(&mut cmd, Duration::from_secs(3))
+        .expect("fast command should produce output within timeout");
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        text.contains("hello"),
+        "captured output should contain 'hello', got: {text:?}"
+    );
+}
+
+#[test]
+fn bounded_command_output_times_out_on_hang() {
+    use std::time::{Duration, Instant};
+    // A command that stays alive well past the probe timeout, so the only way
+    // to return promptly is the bounded-timeout / kill path.
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("ping");
+        c.args(["-n", "999", "-w", "60000", "192.0.2.1"]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sleep");
+        c.arg("60");
+        c
+    };
+    let start = Instant::now();
+    let result = bounded_command_output(&mut cmd, Duration::from_millis(500));
+    let elapsed = start.elapsed();
+    assert!(
+        result.is_none(),
+        "a hanging command should time out and yield None"
+    );
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "should be bounded well under the hang duration; took {elapsed:?}"
+    );
+}
+
+#[test]
 fn build_inference_graph_creates_roots_and_edges() {
     let config: TomlValue = r#"
 [inference_graph]

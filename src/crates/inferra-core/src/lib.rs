@@ -8521,18 +8521,273 @@ fn services_for_event_ids(events: &[EventRow], event_ids: &[String]) -> Vec<Stri
         .collect()
 }
 
+/// Bounded wall-clock timeout for a single container-runtime (`docker`/`podman`)
+/// probe. Kept in sync with the CLI `STATUS_PROBE_TIMEOUT` so the overview path
+/// returns promptly even when the runtime daemon is unresponsive.
+const RUNTIME_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// On Windows, wrap the spawned child in a kill-on-close Job Object so that
+/// grandchildren (e.g. a container-runtime daemon proxy) that inherited the
+/// caller's stdout pipe are terminated when the guard is dropped. This prevents
+/// a lingering grandchild from keeping the caller's pipe open after
+/// `bounded_command_output` returns, which would hang the test runner at exit.
+#[cfg(windows)]
+mod win_job {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+
+    type Handle = *mut std::ffi::c_void;
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS: u32 = 9;
+
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    extern "system" {
+        fn CreateJobObjectW(lp_job_attributes: *mut u8, lp_name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            h_job: Handle,
+            info_class: u32,
+            lp_info: *mut u8,
+            cb_info: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+        fn GetStdHandle(n_std_handle: u32) -> Handle;
+        fn GetHandleInformation(h_object: Handle, lpdw_flags: *mut u32) -> i32;
+        fn SetHandleInformation(h_object: Handle, dw_mask: u32, dw_flags: u32) -> i32;
+    }
+
+    /// RAII guard for a kill-on-close Job Object. When dropped, all processes
+    /// assigned to the job (including grandchildren) are terminated.
+    pub(crate) struct JobGuard {
+        handle: Handle,
+    }
+
+    impl JobGuard {
+        /// Create a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+        pub(crate) fn new() -> Option<Self> {
+            unsafe {
+                let handle = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                let mut info = JobObjectExtendedLimitInformation::default();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let ok = SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFO_CLASS,
+                    &mut info as *mut _ as *mut u8,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if ok == 0 {
+                    CloseHandle(handle);
+                    return None;
+                }
+                Some(Self { handle })
+            }
+        }
+
+        /// Assign `child` to the job so it (and any grandchildren it spawns)
+        /// are killed when the guard is dropped.
+        pub(crate) fn assign(&self, child: &Child) -> bool {
+            unsafe { AssignProcessToJobObject(self.handle, child.as_raw_handle() as Handle) != 0 }
+        }
+    }
+
+    impl Drop for JobGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.handle);
+            }
+        }
+    }
+
+    /// Temporarily marks the process's stdout and stderr handles as
+    /// non-inheritable. While the guard is alive, `CreateProcess` with
+    /// `bInheritHandles=TRUE` will NOT pass these handles to the child (or
+    /// any grandchild), so a lingering grandchild cannot keep the caller's
+    /// pipe (e.g. the cargo test-output pipe) open after we return. On drop
+    /// the original inherit flags are restored.
+    pub(crate) struct StdHandleInheritanceGuard {
+        stdout: Handle,
+        stdout_inherit: u32,
+        stderr: Handle,
+        stderr_inherit: u32,
+    }
+
+    impl StdHandleInheritanceGuard {
+        pub(crate) fn new() -> Self {
+            unsafe {
+                let mut stdout = GetStdHandle(STD_OUTPUT_HANDLE);
+                let mut stderr = GetStdHandle(STD_ERROR_HANDLE);
+                let mut stdout_flags = 0u32;
+                let mut stderr_flags = 0u32;
+                if !stdout.is_null() && GetHandleInformation(stdout, &mut stdout_flags) != 0 {
+                    SetHandleInformation(stdout, HANDLE_FLAG_INHERIT, 0);
+                } else {
+                    stdout = std::ptr::null_mut();
+                }
+                if !stderr.is_null() && GetHandleInformation(stderr, &mut stderr_flags) != 0 {
+                    SetHandleInformation(stderr, HANDLE_FLAG_INHERIT, 0);
+                } else {
+                    stderr = std::ptr::null_mut();
+                }
+                Self {
+                    stdout,
+                    stdout_inherit: stdout_flags & HANDLE_FLAG_INHERIT,
+                    stderr,
+                    stderr_inherit: stderr_flags & HANDLE_FLAG_INHERIT,
+                }
+            }
+        }
+    }
+
+    impl Drop for StdHandleInheritanceGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.stdout.is_null() {
+                    SetHandleInformation(self.stdout, HANDLE_FLAG_INHERIT, self.stdout_inherit);
+                }
+                if !self.stderr.is_null() {
+                    SetHandleInformation(self.stderr, HANDLE_FLAG_INHERIT, self.stderr_inherit);
+                }
+            }
+        }
+    }
+}
+
+/// Spawn `command` with piped stdout and null stdin/stderr, read the captured
+/// stdout on a worker thread, and return the bytes iff the child exits
+/// successfully and the reader finishes within `timeout`.
+///
+/// On timeout the child is killed and reaped and `None` is returned, so a
+/// lingering grandchild (e.g. a container-runtime daemon proxy on Windows)
+/// that inherited the stdout pipe write-handle and keeps `read_to_end` blocked
+/// cannot hang the caller. The detached reader thread is never joined, which is
+/// what breaks the inherited-pipe deadlock: the caller thread never blocks on
+/// stdout EOF. On Windows the caller's stdout/stderr handles are temporarily
+/// marked non-inheritable so grandchildren cannot keep the caller's pipe open
+/// after the function returns, and the child is placed in a kill-on-close Job
+/// Object as a second line of defense.
+fn bounded_command_output(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    use std::io::Read;
+
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+
+    // On Windows, temporarily mark the caller's stdout/stderr handles as
+    // non-inheritable so the spawned child (and its grandchildren) cannot
+    // inherit them. This prevents a lingering grandchild from keeping the
+    // caller's pipe open after we return (e.g. cargo's test-output pipe),
+    // which would hang the test runner at exit.
+    #[cfg(windows)]
+    let _std_guard = win_job::StdHandleInheritanceGuard::new();
+
+    let mut child = command.spawn().ok()?;
+
+    // On Windows, also assign the child to a kill-on-close Job Object as a
+    // second line of defense: any descendant of the child is terminated when
+    // the guard is dropped.
+    #[cfg(windows)]
+    let _job_guard = {
+        let guard = win_job::JobGuard::new();
+        if let Some(ref g) = guard {
+            let _ = g.assign(&child);
+        }
+        guard
+    };
+
+    let stdout = child.stdout.take();
+
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut stream) = stdout {
+            let _ = stream.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+
+    let deadline = std::time::Instant::now() + timeout;
+    let exited_success = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => break false,
+        }
+    };
+
+    if !exited_success {
+        return None;
+    }
+
+    // The child exited; the reader thread should finish once the pipe closes.
+    // Use the remaining time until the deadline so a grandchild that inherited
+    // the pipe write-handle cannot keep us blocked past the overall timeout.
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    rx.recv_timeout(remaining).ok()
+    // On Windows, _job_guard is dropped here: kills any surviving grandchildren.
+}
+
 fn discover_runtime_containers() -> Option<Vec<RuntimeContainer>> {
     for binary in ["docker", "podman"] {
-        let output = std::process::Command::new(binary)
-            .args(["ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}"])
-            .output();
-        let Ok(output) = output else {
+        let mut command = std::process::Command::new(binary);
+        command.args(["ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}"]);
+        let Some(bytes) = bounded_command_output(&mut command, RUNTIME_PROBE_TIMEOUT) else {
             continue;
         };
-        if !output.status.success() {
-            continue;
-        }
-        let containers = String::from_utf8_lossy(&output.stdout)
+        let containers = String::from_utf8_lossy(&bytes)
             .lines()
             .filter_map(parse_container_line)
             .take(30)

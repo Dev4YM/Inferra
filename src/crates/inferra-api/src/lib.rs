@@ -746,17 +746,17 @@ async fn api_overview(
     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let paths_for_snapshot = state.paths.clone();
     let overview_json = serde_json::to_value(&overview).unwrap_or_else(|_| json!({}));
-    tokio::spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || {
-            persist_ui_snapshot(
-                paths_for_snapshot.as_ref(),
-                SNAPSHOT_OVERVIEW,
-                &overview_json,
-                UI_SNAPSHOT_SOURCE_CORE,
-                None,
-            )
-        })
-        .await;
+    // Fire-and-forget snapshot persistence on a detached OS thread so the
+    // tokio runtime does not wait for it on shutdown (which would hang the
+    // test runner at exit). The snapshot is best-effort and transactional.
+    std::thread::spawn(move || {
+        let _ = persist_ui_snapshot(
+            paths_for_snapshot.as_ref(),
+            SNAPSHOT_OVERVIEW,
+            &overview_json,
+            UI_SNAPSHOT_SOURCE_CORE,
+            None,
+        );
     });
     Ok(Json(overview))
 }
@@ -2621,17 +2621,14 @@ async fn api_collectors(State(state): State<AppState>) -> Json<CollectorsRespons
     };
     let paths_for_snapshot = state.paths.clone();
     let snapshot_json = serde_json::to_value(&response).unwrap_or_else(|_| json!({}));
-    tokio::spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || {
-            persist_ui_snapshot(
-                paths_for_snapshot.as_ref(),
-                SNAPSHOT_CONTROL,
-                &snapshot_json,
-                UI_SNAPSHOT_SOURCE_CORE,
-                None,
-            )
-        })
-        .await;
+    std::thread::spawn(move || {
+        let _ = persist_ui_snapshot(
+            paths_for_snapshot.as_ref(),
+            SNAPSHOT_CONTROL,
+            &snapshot_json,
+            UI_SNAPSHOT_SOURCE_CORE,
+            None,
+        );
     });
     Json(response)
 }
@@ -3797,17 +3794,14 @@ async fn api_topology(State(state): State<AppState>) -> Json<JsonValue> {
     let payload = json!({ "edges": topology_edges(&cfg) });
     let paths_for_snapshot = state.paths.clone();
     let snapshot_payload = payload.clone();
-    tokio::spawn(async move {
-        let _ = tokio::task::spawn_blocking(move || {
-            persist_ui_snapshot(
-                paths_for_snapshot.as_ref(),
-                SNAPSHOT_GRAPH,
-                &snapshot_payload,
-                UI_SNAPSHOT_SOURCE_CORE,
-                None,
-            )
-        })
-        .await;
+    std::thread::spawn(move || {
+        let _ = persist_ui_snapshot(
+            paths_for_snapshot.as_ref(),
+            SNAPSHOT_GRAPH,
+            &snapshot_payload,
+            UI_SNAPSHOT_SOURCE_CORE,
+            None,
+        );
     });
     Json(payload)
 }
