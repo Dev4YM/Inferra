@@ -1752,6 +1752,100 @@ min_penalty_multiplier = 0.5
 }
 
 #[test]
+fn build_hypotheses_collapses_duplicate_cause_types_and_merges_evidence() {
+    let config: TomlValue = r#"
+[hypothesis_engine]
+max_hypotheses_per_incident = 5
+min_supporting_events = 1
+min_generation_confidence = 0.1
+"#
+    .parse()
+    .expect("parse config");
+    // Two independent same-service escalation chains produce two inference-graph
+    // origin candidates that both map to cause_type "service_instability" with
+    // disjoint supporting evidence -- the duplicate-title regression observed in
+    // the incident detail UI. The ranked output must collapse them into one
+    // hypothesis per cause type and keep the merged evidence.
+    let events = vec![
+        event(
+            "a1",
+            "alpha",
+            "alpha checkpoint lag rising",
+            SEVERITY_WARN,
+            "app",
+            "2026-07-01T10:00:00Z",
+        ),
+        event(
+            "a2",
+            "alpha",
+            "alpha checkpoint stall observed",
+            SEVERITY_ERROR,
+            "app",
+            "2026-07-01T10:00:20Z",
+        ),
+        event(
+            "b1",
+            "beta",
+            "beta queue depth climbing",
+            SEVERITY_WARN,
+            "app",
+            "2026-07-01T10:01:00Z",
+        ),
+        event(
+            "b2",
+            "beta",
+            "beta queue overflow",
+            SEVERITY_ERROR,
+            "app",
+            "2026-07-01T10:01:20Z",
+        ),
+    ];
+    let graph = build_inference_graph(&config, &events);
+    let same_cause_origins = graph
+        .root_candidates
+        .iter()
+        .filter(|event_id| {
+            dominant_outgoing_edge_type(&graph, event_id).as_deref()
+                == Some("same_service_escalation")
+        })
+        .count();
+    assert!(
+        same_cause_origins >= 2,
+        "scenario must yield at least two origin candidates with the same cause, got {same_cause_origins}"
+    );
+    let hypotheses = build_hypotheses(
+        &config,
+        "inc-dup",
+        &events,
+        "2026-07-01T10:02:00Z",
+        &graph,
+        &LearningArtifacts::default(),
+    );
+    assert!(!hypotheses.is_empty());
+    let mut seen_causes = std::collections::BTreeSet::new();
+    for hypothesis in &hypotheses {
+        assert!(
+            seen_causes.insert(hypothesis.cause_type.clone()),
+            "ranked output contains duplicate cause_type {}",
+            hypothesis.cause_type
+        );
+    }
+    let instability = hypotheses
+        .iter()
+        .find(|hypothesis| hypothesis.cause_type == "service_instability")
+        .expect("collapsed service_instability hypothesis");
+    for event_id in ["a1", "a2", "b1", "b2"] {
+        assert!(
+            instability
+                .supporting_events
+                .iter()
+                .any(|id| id == event_id),
+            "merged supporting evidence should include {event_id}"
+        );
+    }
+}
+
+#[test]
 fn parse_container_line_extracts_runtime_container() {
     let container =
         parse_container_line("api\tghcr.io/acme/api:1.2\tUp 4 minutes").expect("container line");
@@ -2627,7 +2721,10 @@ fn load_json_file_treats_empty_or_corrupt_sidecar_as_missing() {
     let empty_path = root.join("scoring_weights.json");
     fs::write(&empty_path, "").expect("write empty sidecar");
     let empty = load_json_file_cached::<LearnedScoringWeights>(&empty_path).expect("load empty");
-    assert!(empty.is_none(), "empty sidecar should be treated as missing");
+    assert!(
+        empty.is_none(),
+        "empty sidecar should be treated as missing"
+    );
 
     let corrupt_path = root.join("calibration.json");
     fs::write(&corrupt_path, "{not-json").expect("write corrupt sidecar");

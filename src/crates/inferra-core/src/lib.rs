@@ -2033,14 +2033,23 @@ pub fn reconcile_new_events(
                 build_inference_graph_with_learning(config, &incident_events, &learning);
             incidents.upsert_inference_graph_snapshot(&StoredInferenceGraphSnapshot {
                 incident_id: incident_id.clone(),
-                graph_data: serde_json::to_value(&inference_graph)
-                    .unwrap_or_else(|_| serde_json::json!({})),
+                graph_data: serde_json::to_value(&inference_graph).unwrap_or_else(|error| {
+                    eprintln!(
+                        "inferra-core: serializing inference graph for incident {incident_id} failed (storing empty snapshot): {error}"
+                    );
+                    serde_json::json!({})
+                }),
                 created_at: updated_at.clone(),
                 event_count: incident_event_ids.len() as i64,
             })?;
             let previous_hypotheses = incidents
                 .hypothesis_records(&incident_id)
-                .unwrap_or_default();
+                .unwrap_or_else(|error| {
+                    eprintln!(
+                        "inferra-core: reading previous hypotheses for incident {incident_id} failed (adaptive learning history may miss this cycle): {error}"
+                    );
+                    Vec::new()
+                });
             let hypotheses = build_hypotheses(
                 config,
                 &incident_id,
@@ -2990,19 +2999,6 @@ fn build_hypotheses(
         })
         .unwrap_or(0.1)
         .clamp(0.0, 1.0);
-    let dedup_overlap_threshold = config
-        .get("hypothesis_engine")
-        .and_then(|value| value.get("dedup_overlap_threshold"))
-        .and_then(TomlValue::as_float)
-        .or_else(|| {
-            config
-                .get("hypothesis_engine")
-                .and_then(|value| value.get("dedup_overlap_threshold"))
-                .and_then(TomlValue::as_integer)
-                .map(|value| value as f64)
-        })
-        .unwrap_or(0.5)
-        .clamp(0.0, 1.0);
     let dependency_support = events
         .iter()
         .filter(|event| {
@@ -3298,15 +3294,29 @@ fn build_hypotheses(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| candidate_tiebreak_ordering(config, left, right))
     });
+    // Collapse candidates that would render as the same explanation (same cause
+    // type, which the UI shows as the hypothesis title): keep the highest-scoring
+    // candidate and merge the duplicates' supporting evidence into it so the
+    // ranked list only presents distinct causes.
     let mut deduped = Vec::<Candidate>::new();
     for candidate in candidates {
-        let duplicate = deduped.iter().any(|existing| {
-            existing.cause_type == candidate.cause_type
-                && candidate_overlap_ratio(existing, &candidate) >= dedup_overlap_threshold
-        });
-        if !duplicate {
-            deduped.push(candidate);
+        if let Some(existing) = deduped
+            .iter_mut()
+            .find(|existing| existing.cause_type == candidate.cause_type)
+        {
+            existing
+                .supporting_events
+                .extend(candidate.supporting_events);
+            existing.supporting_events.sort();
+            existing.supporting_events.dedup();
+            existing
+                .affected_services
+                .extend(candidate.affected_services);
+            existing.affected_services.sort();
+            existing.affected_services.dedup();
+            continue;
         }
+        deduped.push(candidate);
     }
     let max_hypotheses = config
         .get("hypothesis_engine")
@@ -3382,14 +3392,23 @@ fn refresh_single_incident_reasoning(
     let inference_graph = build_inference_graph_with_learning(config, &incident_events, learning);
     incidents.upsert_inference_graph_snapshot(&StoredInferenceGraphSnapshot {
         incident_id: incident_id.to_string(),
-        graph_data: serde_json::to_value(&inference_graph)
-            .unwrap_or_else(|_| serde_json::json!({})),
+        graph_data: serde_json::to_value(&inference_graph).unwrap_or_else(|error| {
+            eprintln!(
+                "inferra-core: serializing inference graph for incident {incident_id} failed (storing empty snapshot): {error}"
+            );
+            serde_json::json!({})
+        }),
         created_at: updated_at.clone(),
         event_count: incident_events.len() as i64,
     })?;
     let previous_hypotheses = incidents
         .hypothesis_records(incident_id)
-        .unwrap_or_default();
+        .unwrap_or_else(|error| {
+            eprintln!(
+                "inferra-core: reading previous hypotheses for incident {incident_id} failed (adaptive learning history may miss this cycle): {error}"
+            );
+            Vec::new()
+        });
     let hypotheses = build_hypotheses(
         config,
         incident_id,
@@ -9492,20 +9511,6 @@ fn dependency_proximity_score(cause_type: &str, events: &[EventRow]) -> f64 {
     }
 }
 
-fn candidate_overlap_ratio(left: &Candidate, right: &Candidate) -> f64 {
-    let left_set = left
-        .supporting_events
-        .iter()
-        .collect::<std::collections::BTreeSet<_>>();
-    let right_set = right
-        .supporting_events
-        .iter()
-        .collect::<std::collections::BTreeSet<_>>();
-    let intersection = left_set.intersection(&right_set).count() as f64;
-    let smaller = left_set.len().min(right_set.len()).max(1) as f64;
-    intersection / smaller
-}
-
 fn anomaly_trigger_threshold(config: &TomlValue) -> f64 {
     let spike_z = config
         .get("anomaly_detection")
@@ -9653,18 +9658,11 @@ fn unix_seconds() -> i64 {
 }
 
 fn now_iso() -> String {
-    let seconds = unix_seconds();
-    chrono_like_iso(seconds)
-}
-
-fn chrono_like_iso(seconds: i64) -> String {
-    time::OffsetDateTime::from_unix_timestamp(seconds)
-        .ok()
-        .and_then(|dt| {
-            dt.format(&time::format_description::well_known::Rfc3339)
-                .ok()
-        })
-        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
+    // Canonical fixed-millisecond UTC shared across every crate. The previous
+    // whole-second output here was the source of the lexical-ordering bug:
+    // sub-second timestamps from other crates sorted before same-instant
+    // whole-second timestamps produced here. See `inferra_contracts::time_fmt`.
+    inferra_contracts::time_fmt::now_iso()
 }
 
 fn severity_counts_payload(events: &[EventRow]) -> serde_json::Value {
@@ -9746,7 +9744,7 @@ fn noise_payload(
 }
 
 fn parse_rfc3339(raw: &str) -> Option<time::OffsetDateTime> {
-    time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339).ok()
+    inferra_contracts::time_fmt::parse_rfc3339(raw)
 }
 
 pub fn enrich_incident_rows_with_latest_traces(
@@ -9757,15 +9755,29 @@ pub fn enrich_incident_rows_with_latest_traces(
     let (Some(incidents_db), Some(events_db)) = (incidents_db, events_db) else {
         return Ok(incidents);
     };
-    incidents
+    // Batched: one query for every incident's event ids plus a bounded number of
+    // queries for the trace summaries, instead of two queries per incident row.
+    let incident_ids = incidents
+        .iter()
+        .map(|incident| incident.incident_id.clone())
+        .collect::<Vec<_>>();
+    let mut event_ids_by_incident = incidents_db.incident_event_ids_for_incidents(&incident_ids)?;
+    let groups = incidents
+        .iter()
+        .filter_map(|incident| {
+            event_ids_by_incident
+                .remove(&incident.incident_id)
+                .map(|event_ids| (incident.incident_id.clone(), event_ids))
+        })
+        .collect::<Vec<_>>();
+    let mut summaries = events_db.latest_trace_summaries_for_event_id_groups(&groups)?;
+    Ok(incidents
         .into_iter()
         .map(|mut incident| {
-            let event_ids = incidents_db.incident_event_ids(&incident.incident_id)?;
-            incident.latest_trace_summary =
-                events_db.latest_trace_summary_for_event_ids(&event_ids)?;
-            Ok(incident)
+            incident.latest_trace_summary = summaries.remove(&incident.incident_id);
+            incident
         })
-        .collect()
+        .collect())
 }
 
 fn enrich_service_rows(

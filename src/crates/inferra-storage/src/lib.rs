@@ -68,6 +68,9 @@ const MAX_INDEXED_ATTR_TEXT_LEN: usize = 1024;
 const MAX_FTS_RAW_QUERY_LEN: usize = 512;
 const MAX_FTS_TOKEN_LEN: usize = 64;
 const MAX_FTS_TOKEN_COUNT: usize = 8;
+/// Chunk size for `IN (...)` placeholder lists in batched queries, kept well
+/// under SQLite's bound-parameter limit.
+const MAX_SQL_IN_PARAMS: usize = 900;
 
 /// Sanitize user `q=` input into a conservative FTS5 `MATCH` expression (AND of word tokens).
 fn sanitize_fts_match_input(raw: &str) -> Option<String> {
@@ -821,6 +824,10 @@ impl EventsStore {
         after_event_id: &str,
         limit: usize,
     ) -> Result<Vec<EventRow>> {
+        // Normalize the caller-supplied cursor so a whole-second or
+        // varied-precision timestamp still compares correctly against the
+        // canonical (fixed-millisecond) values stored in the column.
+        let after_timestamp = normalize_event_timestamp(after_timestamp);
         let lim = limit.clamp(1, 2000) as i64;
         let mut stmt = self
             .conn
@@ -1015,6 +1022,94 @@ impl EventsStore {
         Ok(Some(summary))
     }
 
+    /// Batched variant of [`Self::latest_trace_summary_for_event_ids`]: resolves the
+    /// latest trace summary for many event-id groups (e.g. one group per incident)
+    /// with a bounded number of queries instead of two per group. Returns a map keyed
+    /// by the group key; groups without any trace-bearing events are omitted.
+    pub fn latest_trace_summaries_for_event_id_groups(
+        &self,
+        groups: &[(String, Vec<String>)],
+    ) -> Result<HashMap<String, TraceSummary>> {
+        let mut wanted = HashSet::new();
+        let unique_event_ids = groups
+            .iter()
+            .flat_map(|(_, event_ids)| event_ids.iter())
+            .filter(|event_id| wanted.insert((*event_id).clone()))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut seeds_by_event_id = HashMap::<String, TraceSummary>::new();
+        for chunk in unique_event_ids.chunks(MAX_SQL_IN_PARAMS) {
+            let placeholders = (0..chunk.len())
+                .map(|idx| format!("?{}", idx + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT event_id, trace_id, timestamp, service_id, source_type, severity, message, signal_kind, deployment_environment
+                 FROM events
+                 WHERE event_id IN ({placeholders})
+                   AND trace_id IS NOT NULL
+                   AND trim(trace_id) != ''"
+            );
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .context("prepare batched trace summary seeds")?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                    let event_id: String = row.get(0)?;
+                    let severity = row.get::<_, Option<i64>>(5)?;
+                    Ok((
+                        event_id,
+                        TraceSummary {
+                            trace_id: row.get(1)?,
+                            event_count: 0,
+                            last_seen_at: row.get(2)?,
+                            service_id: row.get(3)?,
+                            source_type: row.get(4)?,
+                            severity: severity.map(SeverityValue::Level),
+                            sample_message: row.get(6)?,
+                            signal_kind: row.get(7)?,
+                            deployment_environment: row.get(8)?,
+                        },
+                    ))
+                })
+                .context("query batched trace summary seeds")?;
+            for row in rows {
+                let (event_id, seed) = row?;
+                seeds_by_event_id.insert(event_id, seed);
+            }
+        }
+        let mut out = HashMap::new();
+        for (group_key, event_ids) in groups {
+            let mut group_seen = HashSet::new();
+            let members = event_ids
+                .iter()
+                .filter(|event_id| group_seen.insert((*event_id).clone()))
+                .filter_map(|event_id| seeds_by_event_id.get(event_id).map(|seed| (event_id, seed)))
+                .collect::<Vec<_>>();
+            // Same selection rule as the per-group query: latest timestamp, then
+            // highest event_id (both compared bytewise, like SQLite TEXT).
+            let Some((_, latest)) = members
+                .iter()
+                .max_by(|(left_id, left), (right_id, right)| {
+                    left.last_seen_at
+                        .cmp(&right.last_seen_at)
+                        .then_with(|| left_id.cmp(right_id))
+                })
+                .copied()
+            else {
+                continue;
+            };
+            let mut summary = latest.clone();
+            summary.event_count = members
+                .iter()
+                .filter(|(_, seed)| seed.trace_id.eq_ignore_ascii_case(&summary.trace_id))
+                .count() as i64;
+            out.insert(group_key.clone(), summary);
+        }
+        Ok(out)
+    }
+
     fn push_log_query_filters(
         sql: &mut String,
         params: &mut Vec<rusqlite::types::Value>,
@@ -1029,7 +1124,7 @@ impl EventsStore {
         {
             sql.push_str(" AND timestamp >= ?");
             sql.push_str(&(params.len() + 1).to_string());
-            params.push(start.to_string().into());
+            params.push(normalize_event_timestamp(start).into());
         } else if let Some(retention) = retention_if_no_explicit_start {
             let retention = retention.max(1);
             sql.push_str(&format!(
@@ -1045,19 +1140,19 @@ impl EventsStore {
         {
             sql.push_str(" AND timestamp < ?");
             sql.push_str(&(params.len() + 1).to_string());
-            params.push(end.to_string().into());
+            params.push(normalize_event_timestamp(end).into());
         }
 
         if let (Some(cts), Some(cid)) = (&query.cursor_timestamp, &query.cursor_event_id) {
-            let cts = cts.trim();
+            let cts = normalize_event_timestamp(cts.trim());
             let cid = cid.trim();
             if !cts.is_empty() && !cid.is_empty() {
                 sql.push_str(" AND (timestamp < ?");
                 sql.push_str(&(params.len() + 1).to_string());
-                params.push(cts.to_string().into());
+                params.push(cts.clone().into());
                 sql.push_str(" OR (timestamp = ?");
                 sql.push_str(&(params.len() + 1).to_string());
-                params.push(cts.to_string().into());
+                params.push(cts.clone().into());
                 sql.push_str(" AND event_id < ?");
                 sql.push_str(&(params.len() + 1).to_string());
                 params.push(cid.to_string().into());
@@ -1098,10 +1193,7 @@ impl EventsStore {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            sql.push_str(" AND message LIKE '%' || ?");
-            sql.push_str(&(params.len() + 1).to_string());
-            sql.push_str(" || '%'");
-            params.push(search.to_string().into());
+            Self::push_message_search_filter(sql, params, search, query.log_fts_enabled);
         }
         if let Some(raw) = query
             .fts_query
@@ -1109,26 +1201,7 @@ impl EventsStore {
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            if query.log_fts_enabled {
-                if let Some(m) = sanitize_fts_match_input(raw) {
-                    sql.push_str(
-                        " AND event_id IN (SELECT event_id FROM events_fts WHERE events_fts MATCH ?",
-                    );
-                    sql.push_str(&(params.len() + 1).to_string());
-                    sql.push(')');
-                    params.push(m.into());
-                } else {
-                    sql.push_str(" AND message LIKE '%' || ?");
-                    sql.push_str(&(params.len() + 1).to_string());
-                    sql.push_str(" || '%'");
-                    params.push(raw.chars().take(256).collect::<String>().into());
-                }
-            } else {
-                sql.push_str(" AND message LIKE '%' || ?");
-                sql.push_str(&(params.len() + 1).to_string());
-                sql.push_str(" || '%'");
-                params.push(raw.to_string().into());
-            }
+            Self::push_message_search_filter(sql, params, raw, query.log_fts_enabled);
         }
         if let Some(source_type) = query
             .source_type
@@ -1165,6 +1238,43 @@ impl EventsStore {
                     sql.push(')');
                 }
             }
+        }
+    }
+
+    fn push_message_like_filter(
+        sql: &mut String,
+        params: &mut Vec<rusqlite::types::Value>,
+        needle: String,
+    ) {
+        sql.push_str(" AND message LIKE '%' || ?");
+        sql.push_str(&(params.len() + 1).to_string());
+        sql.push_str(" || '%'");
+        params.push(needle.into());
+    }
+
+    /// Message filter shared by the v1 `search=` and v2 `q=` params: FTS5 `MATCH`
+    /// when FTS is enabled and the input sanitizes to a token query, otherwise a
+    /// `LIKE` substring scan. `LIKE` also stays the fallback for pattern/short
+    /// inputs whose semantics FTS tokenization would change.
+    fn push_message_search_filter(
+        sql: &mut String,
+        params: &mut Vec<rusqlite::types::Value>,
+        raw: &str,
+        fts_enabled: bool,
+    ) {
+        if fts_enabled {
+            if let Some(m) = sanitize_fts_match_input(raw) {
+                sql.push_str(
+                    " AND event_id IN (SELECT event_id FROM events_fts WHERE events_fts MATCH ?",
+                );
+                sql.push_str(&(params.len() + 1).to_string());
+                sql.push(')');
+                params.push(m.into());
+            } else {
+                Self::push_message_like_filter(sql, params, raw.chars().take(256).collect());
+            }
+        } else {
+            Self::push_message_like_filter(sql, params, raw.to_string());
         }
     }
 
@@ -1275,7 +1385,7 @@ impl EventsStore {
         {
             sql.push_str(" AND timestamp >= ?");
             sql.push_str(&(params.len() + 1).to_string());
-            params.push(start.to_string().into());
+            params.push(normalize_event_timestamp(start).into());
         } else {
             sql.push_str(&format!(
                 " AND timestamp >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-{retention} hours')"
@@ -1288,7 +1398,7 @@ impl EventsStore {
         {
             sql.push_str(" AND timestamp < ?");
             sql.push_str(&(params.len() + 1).to_string());
-            params.push(end.to_string().into());
+            params.push(normalize_event_timestamp(end).into());
         }
         sql.push_str(" ORDER BY timestamp ASC, event_id ASC LIMIT ?");
         sql.push_str(&(params.len() + 1).to_string());
@@ -1332,9 +1442,8 @@ impl EventsStore {
         let mut result = IngestBatchResult::default();
         let watermark = events
             .iter()
-            .map(|event| event.collected_at.as_str())
+            .map(|event| normalize_event_timestamp(&event.collected_at))
             .max()
-            .map(str::to_string)
             .unwrap_or_else(now_iso);
         cleanup_expired_dedup_windows(&tx, &watermark)?;
         {
@@ -1357,6 +1466,13 @@ impl EventsStore {
                 .context("prepare event insert")?;
             for original in events {
                 let mut event = original.clone();
+                // Canonicalize the two timestamp fields so externally-supplied
+                // values (collector `TimeCreated`, syslog dates, whole-second
+                // timestamps from older callers) sort lexically against
+                // internally-generated ones. Fingerprints/dedup keys are
+                // timestamp-independent, so this cannot change dedup matching.
+                event.timestamp = normalize_event_timestamp(&event.timestamp);
+                event.collected_at = normalize_event_timestamp(&event.collected_at);
                 let fingerprint = governed_fingerprint(&event, governance);
                 track_fingerprint(&tx, &fingerprint, &event.collected_at)?;
 
@@ -2263,6 +2379,47 @@ impl IncidentsStore {
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Batched variant of [`Self::incident_event_ids`]: one query per chunk of
+    /// incident ids instead of one query per incident (used by incident list
+    /// enrichment). Incidents without linked events are omitted from the map.
+    pub fn incident_event_ids_for_incidents(
+        &self,
+        incident_ids: &[String],
+    ) -> Result<HashMap<String, Vec<String>>> {
+        let mut seen = HashSet::new();
+        let unique = incident_ids
+            .iter()
+            .filter(|incident_id| seen.insert((*incident_id).clone()))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut out = HashMap::<String, Vec<String>>::new();
+        for chunk in unique.chunks(MAX_SQL_IN_PARAMS) {
+            let placeholders = (0..chunk.len())
+                .map(|idx| format!("?{}", idx + 1))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT incident_id, event_id FROM incident_events
+                 WHERE incident_id IN ({placeholders})
+                 ORDER BY incident_id ASC, added_at ASC"
+            );
+            let mut stmt = self
+                .conn
+                .prepare(&sql)
+                .context("prepare batched incident event ids")?;
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
+                .context("query batched incident event ids")?;
+            for row in rows {
+                let (incident_id, event_id) = row?;
+                out.entry(incident_id).or_default().push(event_id);
+            }
         }
         Ok(out)
     }
@@ -4194,10 +4351,14 @@ fn initialize_events_db(path: &Path) -> Result<()> {
         .query_row("SELECT COUNT(*) FROM events_fts", [], |row| row.get(0))
         .unwrap_or(0);
     if fts_rows == 0 {
-        let _ = conn.execute(
+        // Soft failure: search falls back to LIKE until the triggers repopulate
+        // the index, but the miss must be observable.
+        if let Err(error) = conn.execute(
             "INSERT INTO events_fts(event_id, message) SELECT event_id, substr(message, 1, 8192) FROM events",
             [],
-        );
+        ) {
+            eprintln!("inferra-storage: events_fts backfill failed (soft): {error}");
+        }
     }
     conn.execute(
         "INSERT INTO _schema_version(schema_name, version) VALUES ('events', 8)
@@ -4839,13 +5000,19 @@ fn ui_snapshot_from_row(row: &Row<'_>) -> rusqlite::Result<StoredUiSnapshot> {
 }
 
 fn now_iso() -> String {
-    OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+    inferra_contracts::time_fmt::now_iso()
 }
 
 fn parse_rfc3339(raw: &str) -> Option<OffsetDateTime> {
-    OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339).ok()
+    inferra_contracts::time_fmt::parse_rfc3339(raw)
+}
+
+/// Canonicalize a stored timestamp to fixed-millisecond UTC. RFC3339 input of
+/// any sub-second precision or offset is normalized; anything unparseable (an
+/// empty string, or a non-timestamp we don't recognize) is passed through
+/// unchanged so ingestion never drops a field it cannot format.
+fn normalize_event_timestamp(raw: &str) -> String {
+    inferra_contracts::time_fmt::normalize_iso(raw)
 }
 
 #[cfg(test)]
@@ -5326,7 +5493,11 @@ mod tests {
         };
         store
             .insert_batch_governed(
-                &[make("e-old-1", 500), make("e-old-2", 502), make("e-fresh", 200)],
+                &[
+                    make("e-old-1", 500),
+                    make("e-old-2", 502),
+                    make("e-fresh", 200),
+                ],
                 &governance,
             )
             .expect("insert fixtures");
@@ -5765,7 +5936,7 @@ mod tests {
         assert_eq!(summary.event_count, 2);
         assert_eq!(
             summary.last_seen_at.as_deref(),
-            Some("2026-05-14T12:06:00Z")
+            Some("2026-05-14T12:06:00.000Z")
         );
         assert_eq!(summary.service_id.as_deref(), Some("api"));
         assert_eq!(summary.source_type.as_deref(), Some("otlp_json"));
@@ -5825,12 +5996,257 @@ mod tests {
         assert_eq!(summary.event_count, 1);
         assert_eq!(
             summary.last_seen_at.as_deref(),
-            Some("2026-05-14T13:05:00Z")
+            Some("2026-05-14T13:05:00.000Z")
         );
         assert_eq!(
             summary.sample_message.as_deref(),
             Some("latest scoped trace")
         );
+    }
+
+    #[test]
+    fn latest_trace_summaries_for_event_id_groups_matches_per_group_queries() {
+        let (_root, events_db, incidents_db) = temp_db_paths("trace-summary-batch");
+        initialize_databases(&events_db, &incidents_db).expect("initialize dbs");
+        let mut store = EventsStore::open(&events_db)
+            .expect("open events result")
+            .expect("events store present");
+        let mut a_older = NewEventRecord::minimal(
+            "evt-a-1",
+            "2026-05-14T13:00:00Z",
+            "api",
+            2,
+            "older scoped trace",
+            "app",
+            "2026-05-14T13:00:00Z",
+        );
+        a_older.trace_id = Some("11111111111111111111111111111111".into());
+        let mut a_latest = NewEventRecord::minimal(
+            "evt-a-2",
+            "2026-05-14T13:05:00Z",
+            "api",
+            3,
+            "latest scoped trace",
+            "app",
+            "2026-05-14T13:05:00Z",
+        );
+        a_latest.trace_id = Some("aaaabbbbccccddddaaaabbbbccccdddd".into());
+        let mut a_same_trace = NewEventRecord::minimal(
+            "evt-a-3",
+            "2026-05-14T13:04:00Z",
+            "api",
+            2,
+            "same trace uppercase id",
+            "app",
+            "2026-05-14T13:04:00Z",
+        );
+        a_same_trace.trace_id = Some("aaaabbbbccccddddaaaabbbbccccdddd".to_uppercase());
+        let mut out_of_scope = NewEventRecord::minimal(
+            "evt-out",
+            "2026-05-14T13:06:00Z",
+            "api",
+            4,
+            "same trace but not scoped",
+            "app",
+            "2026-05-14T13:06:00Z",
+        );
+        out_of_scope.trace_id = Some("aaaabbbbccccddddaaaabbbbccccdddd".into());
+        let mut b_only = NewEventRecord::minimal(
+            "evt-b-1",
+            "2026-05-14T13:02:00Z",
+            "worker",
+            3,
+            "worker trace",
+            "app",
+            "2026-05-14T13:02:00Z",
+        );
+        b_only.trace_id = Some("33333333333333333333333333333333".into());
+        let no_trace = NewEventRecord::minimal(
+            "evt-c-1",
+            "2026-05-14T13:03:00Z",
+            "worker",
+            2,
+            "no trace attached",
+            "app",
+            "2026-05-14T13:03:00Z",
+        );
+        store
+            .insert_batch(&[
+                a_older,
+                a_latest,
+                a_same_trace,
+                out_of_scope,
+                b_only,
+                no_trace,
+            ])
+            .expect("insert batch trace events");
+
+        let groups = vec![
+            (
+                "inc-a".to_string(),
+                vec![
+                    "evt-a-1".to_string(),
+                    "evt-a-2".to_string(),
+                    "evt-a-3".to_string(),
+                    "evt-a-2".to_string(),
+                ],
+            ),
+            ("inc-b".to_string(), vec!["evt-b-1".to_string()]),
+            ("inc-none".to_string(), vec!["evt-c-1".to_string()]),
+            ("inc-missing".to_string(), vec!["evt-ghost".to_string()]),
+        ];
+        let batched = store
+            .latest_trace_summaries_for_event_id_groups(&groups)
+            .expect("batched trace summaries");
+
+        // The batched path must return exactly what the per-group query returns.
+        for (group_key, event_ids) in &groups {
+            let single = store
+                .latest_trace_summary_for_event_ids(event_ids)
+                .expect("per-group trace summary");
+            match single {
+                Some(expected) => {
+                    let got = batched
+                        .get(group_key)
+                        .unwrap_or_else(|| panic!("batched summary missing for {group_key}"));
+                    assert_eq!(got.trace_id, expected.trace_id, "trace for {group_key}");
+                    assert_eq!(
+                        got.event_count, expected.event_count,
+                        "count for {group_key}"
+                    );
+                    assert_eq!(
+                        got.last_seen_at, expected.last_seen_at,
+                        "last_seen_at for {group_key}"
+                    );
+                    assert_eq!(
+                        got.sample_message, expected.sample_message,
+                        "message for {group_key}"
+                    );
+                }
+                None => assert!(
+                    !batched.contains_key(group_key),
+                    "batched summary should be absent for {group_key}"
+                ),
+            }
+        }
+        // Spot-check the interesting group: latest trace wins, count is scoped and
+        // case-insensitive, the unscoped event with the same trace is excluded.
+        let inc_a = batched.get("inc-a").expect("inc-a summary");
+        assert_eq!(inc_a.trace_id, "aaaabbbbccccddddaaaabbbbccccdddd");
+        assert_eq!(inc_a.event_count, 2);
+    }
+
+    #[test]
+    fn incident_event_ids_for_incidents_matches_per_incident_query() {
+        let (_root, events_db, incidents_db) = temp_db_paths("incident-event-ids-batch");
+        initialize_databases(&events_db, &incidents_db).expect("initialize dbs");
+        let store = IncidentsStore::open(&incidents_db)
+            .expect("open incidents result")
+            .expect("incidents store present");
+        let rows = [
+            ("inc-1", "evt-1", "2026-05-14T13:00:00Z"),
+            ("inc-1", "evt-2", "2026-05-14T13:01:00Z"),
+            ("inc-2", "evt-3", "2026-05-14T13:02:00Z"),
+        ];
+        for (incident_id, event_id, added_at) in rows {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO incident_events(incident_id, event_id, added_at) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![incident_id, event_id, added_at],
+                )
+                .expect("insert incident event link");
+        }
+        let batched = store
+            .incident_event_ids_for_incidents(&[
+                "inc-1".to_string(),
+                "inc-2".to_string(),
+                "inc-1".to_string(),
+                "inc-empty".to_string(),
+            ])
+            .expect("batched incident event ids");
+        assert_eq!(
+            batched.get("inc-1").cloned().unwrap_or_default(),
+            store.incident_event_ids("inc-1").expect("inc-1 ids")
+        );
+        assert_eq!(
+            batched.get("inc-2").cloned().unwrap_or_default(),
+            store.incident_event_ids("inc-2").expect("inc-2 ids")
+        );
+        assert!(!batched.contains_key("inc-empty"));
+    }
+
+    #[test]
+    fn v1_search_uses_fts_when_enabled_and_keeps_like_fallbacks() {
+        let (_root, events_db, incidents_db) = temp_db_paths("v1-search-fts");
+        initialize_databases(&events_db, &incidents_db).expect("initialize dbs");
+        let mut store = EventsStore::open(&events_db)
+            .expect("open events result")
+            .expect("events store present");
+        let first_ts = recent_iso(6);
+        let second_ts = recent_iso(5);
+        store
+            .insert_batch(&[
+                NewEventRecord::minimal(
+                    "e-v1-1",
+                    &first_ts,
+                    "api",
+                    2,
+                    "alpha bravo uniquesearchmarker",
+                    "app",
+                    &first_ts,
+                ),
+                NewEventRecord::minimal(
+                    "e-v1-2",
+                    &second_ts,
+                    "api",
+                    2,
+                    "colon::token here",
+                    "app",
+                    &second_ts,
+                ),
+            ])
+            .expect("insert events");
+
+        let query_with = |search: &str, fts: bool| LogsQuery {
+            limit: 10,
+            retention_hours: 72,
+            search: Some(search.into()),
+            log_fts_enabled: fts,
+            ..Default::default()
+        };
+
+        // Token search with FTS enabled resolves through the FTS index.
+        let rows = store
+            .query_logs(&query_with("uniquesearchmarker", true))
+            .expect("fts-backed v1 search");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event_id.as_deref(), Some("e-v1-1"));
+
+        // Pattern-only input that FTS tokenization would drop stays on LIKE even
+        // with FTS enabled (mirrors the v2 `q=` fallback).
+        let rows = store
+            .query_logs(&query_with("::", true))
+            .expect("pattern fallback search");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event_id.as_deref(), Some("e-v1-2"));
+
+        // Prove the token path actually uses MATCH: empty the FTS index directly
+        // (bypassing the sync triggers) and the FTS-enabled search finds nothing,
+        // while the FTS-disabled search still scans messages with LIKE.
+        store
+            .conn
+            .execute("DELETE FROM events_fts", [])
+            .expect("clear fts index");
+        let rows = store
+            .query_logs(&query_with("uniquesearchmarker", true))
+            .expect("fts search on empty index");
+        assert!(rows.is_empty(), "FTS-enabled search must use the FTS index");
+        let rows = store
+            .query_logs(&query_with("uniquesearchmarker", false))
+            .expect("like search without fts");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].event_id.as_deref(), Some("e-v1-1"));
     }
 
     #[test]
@@ -5943,7 +6359,8 @@ mod tests {
             .max_event_cursor()
             .expect("max cursor")
             .expect("has rows");
-        assert_eq!(max.0, "2026-05-07T10:00:01Z");
+        // Stored timestamps are canonicalized to fixed-millisecond UTC on insert.
+        assert_eq!(max.0, "2026-05-07T10:00:01.000Z");
         assert_eq!(max.1, "evt-c");
 
         let after_a = store
