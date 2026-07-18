@@ -108,7 +108,10 @@ function DetailRow({ label, value }: { label: string; value: string }) {
 }
 
 export function InferraRuntimePanel({ runtime }: { runtime?: InferraRuntimeSnapshot }) {
-  const resolved = runtime ?? useInferraRuntime();
+  // Always call the hook to satisfy the Rules of Hooks; react-query dedupes the shared
+  // `/api/health` query, so this adds no extra network cost when `runtime` is provided.
+  const fallbackRuntime = useInferraRuntime();
+  const resolved = runtime ?? fallbackRuntime;
   const health = resolved.health;
   const status = health?.status ?? resolved.ready?.status ?? resolved.state;
   const copyPaths = async () => {

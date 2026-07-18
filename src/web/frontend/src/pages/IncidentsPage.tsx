@@ -180,7 +180,7 @@ export function IncidentDetailPage({ mode }: { mode: Mode }) {
           forceInvestigationRun ? `&force=true&run=${forceInvestigationRun}` : ""
         }`
       : null,
-    { deps: [incidentId, mode, forceInvestigationRun] },
+    { deps: [incidentId, mode, forceInvestigationRun], timeoutMs: 180_000 },
   );
   const adaptive = useApiQuery<AdaptiveLearningSummaryResponse>(
     detail.data?.learning_provenance?.artifacts?.length ? "/api/learning/adaptive" : null,

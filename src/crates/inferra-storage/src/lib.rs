@@ -644,6 +644,67 @@ pub fn open_connection(path: &Path, busy_timeout_ms: u64) -> Result<Connection> 
     Ok(conn)
 }
 
+/// Freelist reclaim guard: only pay for the heavy, whole-file-rewriting `VACUUM`
+/// when free pages are a meaningful fraction of the file AND exceed an absolute
+/// floor. This amortizes the cost across many prune passes rather than paying it
+/// on every prune, which matters for the long-lived connections this app keeps.
+const VACUUM_FREELIST_RATIO: f64 = 0.20;
+const VACUUM_FREELIST_FLOOR: i64 = 1024;
+
+/// Decide whether a `VACUUM` is worth its cost given SQLite's freelist stats.
+/// Kept pure so the policy can be unit-tested without a live database. Vacuums
+/// only when the freelist exceeds both the absolute floor and the ratio of the
+/// total page count.
+fn should_vacuum(freelist_count: i64, page_count: i64) -> bool {
+    if page_count <= 0 || freelist_count <= VACUUM_FREELIST_FLOOR {
+        return false;
+    }
+    (freelist_count as f64) / (page_count as f64) > VACUUM_FREELIST_RATIO
+}
+
+/// Reclaim disk/WAL space after a prune pass. Every step is best-effort: failures
+/// are logged to stderr and swallowed so compaction never fails the prune that
+/// triggered it.
+///
+/// Strategy: the app keeps long-lived connections open in WAL mode, so we avoid
+/// switching to `auto_vacuum=INCREMENTAL` (a no-op on existing databases until a
+/// full `VACUUM` rewrites them anyway, and a persistent global mode change) and
+/// instead run a *guarded* `VACUUM` only when the freelist has grown large (see
+/// [`should_vacuum`]). `PRAGMA wal_checkpoint(TRUNCATE)` keeps the WAL file from
+/// growing unbounded (checkpoints and shrinks it back to zero), and
+/// `PRAGMA optimize` refreshes query-planner statistics. `VACUUM` must run
+/// outside a transaction, so callers invoke this only after committing.
+fn run_maintenance(conn: &Connection) {
+    if let Err(error) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+        eprintln!("inferra-storage: wal_checkpoint(TRUNCATE) failed (soft): {error}");
+    }
+    if let Err(error) = conn.execute_batch("PRAGMA optimize;") {
+        eprintln!("inferra-storage: PRAGMA optimize failed (soft): {error}");
+    }
+
+    let stats = (|| -> rusqlite::Result<(i64, i64)> {
+        let freelist = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        let pages = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        Ok((freelist, pages))
+    })();
+    match stats {
+        Ok((freelist, pages)) if should_vacuum(freelist, pages) => {
+            if let Err(error) = conn.execute_batch("VACUUM;") {
+                eprintln!("inferra-storage: guarded VACUUM failed (soft): {error}");
+            } else if let Err(error) = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);") {
+                // VACUUM writes through the WAL; truncate again to free the space.
+                eprintln!(
+                    "inferra-storage: post-VACUUM wal_checkpoint(TRUNCATE) failed (soft): {error}"
+                );
+            }
+        }
+        Ok(_) => {}
+        Err(error) => {
+            eprintln!("inferra-storage: reading freelist stats failed (soft): {error}");
+        }
+    }
+}
+
 pub struct EventsStore {
     conn: Connection,
 }
@@ -1568,21 +1629,30 @@ impl EventsStore {
 
     pub fn prune_expired(&self, retention_hours: i64) -> Result<usize> {
         let cutoff = format!("-{} hours", retention_hours.max(1));
-        self.conn
-            .execute(
-                "DELETE FROM event_attributes WHERE event_id IN (
+        // Delete `event_attributes` and `events` atomically. As two separate
+        // auto-committed statements, a failure between them would permanently
+        // orphan `event_attributes` rows, because the reclaim subquery keys off
+        // surviving `events` rows and would never revisit them.
+        let tx = self
+            .conn
+            .unchecked_transaction()
+            .context("begin prune transaction")?;
+        tx.execute(
+            "DELETE FROM event_attributes WHERE event_id IN (
                 SELECT event_id FROM events WHERE inserted_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)
             )",
-                rusqlite::params![cutoff],
-            )
-            .context("prune event_attributes")?;
-        let deleted = self
-            .conn
+            rusqlite::params![cutoff],
+        )
+        .context("prune event_attributes")?;
+        let deleted = tx
             .execute(
                 "DELETE FROM events WHERE inserted_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)",
                 rusqlite::params![cutoff],
             )
             .context("prune expired events")?;
+        tx.commit().context("commit prune transaction")?;
+        // Reclaim disk/WAL space; best-effort, never fails the prune.
+        run_maintenance(&self.conn);
         Ok(deleted)
     }
 }
@@ -1883,20 +1953,27 @@ impl IncidentsStore {
     /// total number of rows removed. Mirrors `EventsStore::prune_expired`.
     pub fn prune_expired(&self, retention_hours: i64) -> Result<usize> {
         let cutoff = format!("-{} hours", retention_hours.max(1));
-        let ai_removed = self
+        // Delete both aged tables atomically so a mid-prune failure can't leave a
+        // partially-pruned incidents db, mirroring the events-side prune.
+        let tx = self
             .conn
+            .unchecked_transaction()
+            .context("begin incidents prune transaction")?;
+        let ai_removed = tx
             .execute(
                 "DELETE FROM ai_generations WHERE created_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)",
                 rusqlite::params![cutoff],
             )
             .context("prune aged ai_generations")?;
-        let ui_removed = self
-            .conn
+        let ui_removed = tx
             .execute(
                 "DELETE FROM ui_snapshots WHERE updated_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)",
                 rusqlite::params![cutoff],
             )
             .context("prune aged ui_snapshots")?;
+        tx.commit().context("commit incidents prune transaction")?;
+        // Reclaim disk/WAL space; best-effort, never fails the prune.
+        run_maintenance(&self.conn);
         Ok(ai_removed + ui_removed)
     }
 
@@ -5192,6 +5269,164 @@ mod tests {
             .expect("fresh attr count");
         assert_eq!(old_attrs, 0);
         assert_eq!(fresh_attrs, 1);
+    }
+
+    #[test]
+    fn should_vacuum_guard_behaves_as_expected() {
+        // Empty / tiny databases never vacuum.
+        assert!(!should_vacuum(0, 0));
+        assert!(!should_vacuum(0, 100));
+        // Below the absolute floor, even a 100% freelist is ignored.
+        assert!(!should_vacuum(VACUUM_FREELIST_FLOOR, VACUUM_FREELIST_FLOOR));
+        // Above the floor but below the ratio: still no vacuum.
+        assert!(!should_vacuum(VACUUM_FREELIST_FLOOR + 100, 100_000));
+        // Above both the floor and the 20% ratio: vacuum.
+        assert!(should_vacuum(30_000, 100_000));
+        // Exactly at the ratio does not trigger (strict greater-than).
+        assert!(!should_vacuum(2_000, 10_000));
+        // Just over the ratio (and over the floor) triggers.
+        assert!(should_vacuum(2_001, 10_000));
+    }
+
+    #[test]
+    fn prune_transaction_leaves_no_orphaned_event_attributes() {
+        let (_root, events_db, incidents_db) = temp_db_paths("events-prune-no-orphans");
+        initialize_databases(&events_db, &incidents_db).expect("initialize dbs");
+        let mut store = EventsStore::open(&events_db)
+            .expect("open events result")
+            .expect("events store present");
+        let governance = IngestGovernance {
+            dedup_enabled: false,
+            noise_enabled: false,
+            indexed_attribute_keys: vec!["http.status_code".into()],
+            ..Default::default()
+        };
+        let make = |id: &str, code: i64| NewEventRecord {
+            event_id: id.into(),
+            timestamp: "2026-06-05T10:00:00Z".into(),
+            service_id: "api".into(),
+            severity: 3,
+            message: "boom".into(),
+            source_type: "app_http".into(),
+            source_id: "ingest".into(),
+            tags: Vec::new(),
+            fingerprint: format!("fp-{id}"),
+            host_id: "host.local".into(),
+            event_type: 0,
+            timestamp_source: "collector".into(),
+            collected_at: "2026-06-05T10:00:01Z".into(),
+            quality: Some("normalized".into()),
+            structured_data: Some(serde_json::json!({"attributes": {"http.status_code": code}})),
+            raw_offset: None,
+            trace_id: None,
+            span_id: None,
+            signal_kind: "log".into(),
+            deployment_environment: None,
+            severity_text: None,
+        };
+        store
+            .insert_batch_governed(
+                &[make("e-old-1", 500), make("e-old-2", 502), make("e-fresh", 200)],
+                &governance,
+            )
+            .expect("insert fixtures");
+        store
+            .conn
+            .execute(
+                "UPDATE events SET inserted_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-6 hours') WHERE event_id IN ('e-old-1', 'e-old-2')",
+                [],
+            )
+            .expect("backdate old rows");
+
+        let deleted = store.prune_expired(2).expect("prune expired");
+        assert_eq!(deleted, 2);
+
+        // No event_attributes row may reference an event that no longer exists.
+        let orphans: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM event_attributes ea \
+                 LEFT JOIN events e ON ea.event_id = e.event_id \
+                 WHERE e.event_id IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count orphans");
+        assert_eq!(orphans, 0);
+
+        // The surviving event keeps its indexed attribute.
+        let fresh_attrs: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM event_attributes WHERE event_id = 'e-fresh'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("fresh attr count");
+        assert_eq!(fresh_attrs, 1);
+    }
+
+    #[test]
+    fn maintenance_runs_without_error_on_populated_db() {
+        let (_root, events_db, incidents_db) = temp_db_paths("events-maintenance-populated");
+        initialize_databases(&events_db, &incidents_db).expect("initialize dbs");
+        let mut store = EventsStore::open(&events_db)
+            .expect("open events result")
+            .expect("events store present");
+        let governance = IngestGovernance {
+            dedup_enabled: false,
+            noise_enabled: false,
+            indexed_attribute_keys: vec!["http.status_code".into()],
+            ..Default::default()
+        };
+        let batch: Vec<NewEventRecord> = (0..50)
+            .map(|i| NewEventRecord {
+                event_id: format!("e-maint-{i}"),
+                timestamp: "2026-06-05T10:00:00Z".into(),
+                service_id: "api".into(),
+                severity: 2,
+                message: format!("event {i}"),
+                source_type: "app_http".into(),
+                source_id: "ingest".into(),
+                tags: Vec::new(),
+                fingerprint: format!("fp-maint-{i}"),
+                host_id: "host.local".into(),
+                event_type: 0,
+                timestamp_source: "collector".into(),
+                collected_at: "2026-06-05T10:00:01Z".into(),
+                quality: Some("normalized".into()),
+                structured_data: Some(
+                    serde_json::json!({"attributes": {"http.status_code": 200 + i}}),
+                ),
+                raw_offset: None,
+                trace_id: None,
+                span_id: None,
+                signal_kind: "log".into(),
+                deployment_environment: None,
+                severity_text: None,
+            })
+            .collect();
+        store
+            .insert_batch_governed(&batch, &governance)
+            .expect("insert maintenance fixtures");
+
+        // Directly exercising maintenance must not panic or corrupt the db.
+        run_maintenance(&store.conn);
+
+        // WAL was checkpoint-truncated and the db is still fully queryable.
+        let count: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .expect("count events after maintenance");
+        assert_eq!(count, 50);
+        let integrity: String = store
+            .conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .expect("integrity check");
+        assert_eq!(integrity, "ok");
+
+        // The full prune path (which also runs maintenance) succeeds too.
+        store.prune_expired(72).expect("prune with maintenance");
     }
 
     #[test]

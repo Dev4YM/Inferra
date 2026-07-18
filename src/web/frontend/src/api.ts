@@ -120,27 +120,43 @@ export function errorMessage(error: unknown): string {
 
 const DEFAULT_FETCH_TIMEOUT_MS = 30_000;
 
-export async function fetchJson<T>(path: string, init?: RequestInit): Promise<T> {
+/** `fetch` init plus an optional per-request timeout override (defaults to `DEFAULT_FETCH_TIMEOUT_MS`). */
+export type FetchJsonInit = RequestInit & { timeoutMs?: number };
+
+/**
+ * Timeout budget for AI investigation calls that block the server for a runtime-monitor window.
+ * The server samples the host for `monitorSeconds` before responding, so a fixed 30s client
+ * timeout would abort any request whose monitor window (up to 180s) plus model-generation time
+ * exceeds it. We wait at least the monitor window plus headroom for generation and retries.
+ */
+export function aiRequestTimeoutMs(monitorSeconds: number): number {
+  const safeMonitor = Math.min(180, Math.max(0, Math.floor(monitorSeconds) || 0));
+  return Math.max(DEFAULT_FETCH_TIMEOUT_MS, (safeMonitor + 90) * 1000);
+}
+
+export async function fetchJson<T>(path: string, init?: FetchJsonInit): Promise<T> {
+  const { timeoutMs, ...requestInit } = init ?? {};
+  const effectiveTimeout = timeoutMs && timeoutMs > 0 ? timeoutMs : DEFAULT_FETCH_TIMEOUT_MS;
   const controller = new AbortController();
   const timeoutId = window.setTimeout(() => {
-    controller.abort(new DOMException(`Request timed out after ${DEFAULT_FETCH_TIMEOUT_MS}ms`, "TimeoutError"));
-  }, DEFAULT_FETCH_TIMEOUT_MS);
-  if (init?.signal) {
-    if (init.signal.aborted) {
-      controller.abort(init.signal.reason);
+    controller.abort(new DOMException(`Request timed out after ${effectiveTimeout}ms`, "TimeoutError"));
+  }, effectiveTimeout);
+  if (requestInit.signal) {
+    if (requestInit.signal.aborted) {
+      controller.abort(requestInit.signal.reason);
     } else {
-      init.signal.addEventListener("abort", () => controller.abort(init.signal?.reason), { once: true });
+      requestInit.signal.addEventListener("abort", () => controller.abort(requestInit.signal?.reason), { once: true });
     }
   }
 
   let response: Response;
   try {
     response = await fetch(path, {
-      ...init,
+      ...requestInit,
       signal: controller.signal,
       headers: {
         Accept: "application/json",
-        ...apiAuthHeaders(path, init),
+        ...apiAuthHeaders(path, requestInit),
       },
     });
   } catch (error) {
@@ -162,7 +178,7 @@ export async function fetchJson<T>(path: string, init?: RequestInit): Promise<T>
   return parsed as T;
 }
 
-export async function postJson<T>(path: string, body: unknown, init?: RequestInit): Promise<T> {
+export async function postJson<T>(path: string, body: unknown, init?: FetchJsonInit): Promise<T> {
   return fetchJson<T>(path, {
     ...init,
     method: "POST",
@@ -656,7 +672,7 @@ export async function postInvestigateStream(
   return lastDone;
 }
 
-export async function putJson<T>(path: string, body: unknown, init?: RequestInit): Promise<T> {
+export async function putJson<T>(path: string, body: unknown, init?: FetchJsonInit): Promise<T> {
   return fetchJson<T>(path, {
     ...init,
     method: "PUT",

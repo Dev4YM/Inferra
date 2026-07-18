@@ -10,6 +10,8 @@ type QueryOptions<T> = {
   refetchInterval?: number | false;
   refetchIntervalInBackground?: boolean;
   initialData?: T | (() => T | undefined);
+  /** Override the default fetch timeout (ms) for slow endpoints such as AI investigation. */
+  timeoutMs?: number;
 };
 
 export function useApiQuery<T>(path: string | null, options: QueryOptions<T> = {}) {
@@ -20,6 +22,7 @@ export function useApiQuery<T>(path: string | null, options: QueryOptions<T> = {
     refetchInterval,
     refetchIntervalInBackground,
     initialData,
+    timeoutMs,
   } = options;
   const queryClient = useQueryClient();
   const [silentReloads, setSilentReloads] = useState(0);
@@ -35,7 +38,7 @@ export function useApiQuery<T>(path: string | null, options: QueryOptions<T> = {
         ? (initialData as () => T | undefined)()
         : initialData,
     placeholderData: keepPreviousData,
-    queryFn: ({ signal }) => fetchJson<T>(path as string, { signal }),
+    queryFn: ({ signal }) => fetchJson<T>(path as string, { signal, timeoutMs }),
   });
 
   const reload = useCallback(
@@ -46,14 +49,14 @@ export function useApiQuery<T>(path: string | null, options: QueryOptions<T> = {
         const result = await queryClient.fetchQuery({
           queryKey,
           staleTime: 0,
-          queryFn: ({ signal }) => fetchJson<T>(path, { signal }),
+          queryFn: ({ signal }) => fetchJson<T>(path, { signal, timeoutMs }),
         });
         return result;
       } finally {
         if (opts?.silent) setSilentReloads((count) => Math.max(0, count - 1));
       }
     },
-    [enabled, path, queryClient, queryKey],
+    [enabled, path, queryClient, queryKey, timeoutMs],
   );
 
   const setData = useCallback(

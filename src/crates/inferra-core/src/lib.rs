@@ -6251,9 +6251,25 @@ where
     }
     let raw = std::fs::read_to_string(path)
         .map_err(|error| anyhow::anyhow!("read {}: {error}", path.display()))?;
-    let parsed = serde_json::from_str::<T>(&raw)
-        .map_err(|error| anyhow::anyhow!("parse {}: {error}", path.display()))?;
-    Ok(Some(parsed))
+    parse_json_sidecar_file(path, &raw)
+}
+
+/// Parse a small on-disk sidecar JSON file. Empty, whitespace-only, or corrupt
+/// files are treated as absent so callers can seed defaults and rewrite them
+/// (for example `calibration.json` / `scoring_weights.json` left truncated by
+/// an older non-atomic writer or created as a zero-byte placeholder).
+fn parse_json_sidecar_file<T>(_path: &Path, raw: &str) -> Result<Option<T>>
+where
+    T: for<'de> Deserialize<'de>,
+{
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match serde_json::from_str::<T>(trimmed) {
+        Ok(parsed) => Ok(Some(parsed)),
+        Err(_) => Ok(None),
+    }
 }
 
 fn write_json_file<T>(path: &Path, value: &T) -> Result<()>
@@ -6337,9 +6353,14 @@ where
     if value.is_null() {
         return Ok(None);
     }
-    let typed: T = serde_json::from_value(value.clone())
-        .map_err(|error| anyhow::anyhow!("parse cached value: {error}"))?;
-    Ok(Some(typed))
+    // A cached value that no longer deserializes into `T` (for example a sidecar
+    // written by an older schema, or JSON that parses structurally but not into
+    // the target model) is treated as absent so the caller seeds defaults and
+    // rewrites the file. This mirrors `parse_json_sidecar_file`; returning an
+    // error here would otherwise surface as a hard failure (HTTP 500) on the
+    // deterministic scoring hot path (`sync_learning_artifacts` loading
+    // calibration.json / scoring_weights.json).
+    Ok(serde_json::from_value(value.clone()).ok())
 }
 
 fn load_json_file_cached<T>(path: &Path) -> Result<Option<T>>
@@ -6371,8 +6392,12 @@ where
     let value = if path.exists() {
         let raw = std::fs::read_to_string(path)
             .map_err(|error| anyhow::anyhow!("read {}: {error}", path.display()))?;
-        serde_json::from_str::<serde_json::Value>(&raw)
-            .map_err(|error| anyhow::anyhow!("parse {}: {error}", path.display()))?
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str::<serde_json::Value>(trimmed).unwrap_or(serde_json::Value::Null)
+        }
     } else {
         serde_json::Value::Null
     };

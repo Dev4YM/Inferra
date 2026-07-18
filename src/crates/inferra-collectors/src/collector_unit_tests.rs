@@ -584,3 +584,122 @@ fn kubernetes_helpers_extract_workload_health() {
     assert_eq!(kubernetes_restart_count(&pod), 2);
     assert!(kubernetes_oom_killed(&pod));
 }
+
+#[test]
+fn poll_interval_accepts_integer_seconds() {
+    let config: TomlValue = "poll_interval_seconds = 15".parse().expect("parse");
+    let table = config.as_table().expect("table");
+    assert_eq!(poll_interval(table, 10.0).as_secs_f64(), 15.0);
+}
+
+#[test]
+fn poll_interval_rejects_non_finite_seconds() {
+    let config: TomlValue = "poll_interval_seconds = inf".parse().expect("parse");
+    let table = config.as_table().expect("table");
+    // Non-finite values fall back to the default instead of panicking Duration.
+    assert_eq!(poll_interval(table, 7.0).as_secs_f64(), 7.0);
+}
+
+#[test]
+fn host_metrics_thresholds_accept_integer_values() {
+    let config: TomlValue = r#"
+[collectors.host_metrics]
+enabled = true
+poll_interval_seconds = 12
+warn_cpu_percent = 90
+warn_memory_percent = 80
+warn_disk_percent = 95
+"#
+    .parse()
+    .expect("parse");
+    let spec = collector_specs(&config)
+        .into_iter()
+        .find_map(|spec| match spec {
+            CollectorSpec::HostMetrics {
+                poll_interval,
+                warn_cpu_percent,
+                warn_memory_percent,
+                warn_disk_percent,
+            } => Some((
+                poll_interval,
+                warn_cpu_percent,
+                warn_memory_percent,
+                warn_disk_percent,
+            )),
+            _ => None,
+        })
+        .expect("host metrics spec");
+    assert_eq!(spec.0.as_secs_f64(), 12.0);
+    assert_eq!(spec.1, 90.0);
+    assert_eq!(spec.2, 80.0);
+    assert_eq!(spec.3, 95.0);
+}
+
+#[test]
+fn file_tail_reprocesses_after_truncation() {
+    let (root, events_db, incidents_db) = temp_db_paths("file-rotation");
+    initialize_databases(&events_db, &incidents_db).expect("init dbs");
+    let log_path = root.join("app.log");
+    fs::write(&log_path, "first line\nsecond line\n").expect("write log");
+    let targets = vec![FileTailTarget {
+        path: log_path.clone(),
+        service_id: Some("app".into()),
+        service_id_from_filename: false,
+        multiline_pattern: None,
+    }];
+
+    let first = collect_file_events(&events_db, &targets, false).expect("first pass");
+    assert_eq!(first.len(), 2);
+
+    let idle = collect_file_events(&events_db, &targets, false).expect("idle pass");
+    assert!(idle.is_empty());
+
+    // Rotate/truncate in place: the file shrinks below the stored offset.
+    fs::write(&log_path, "post rotation\n").expect("rotate log");
+    let rotated = collect_file_events(&events_db, &targets, false).expect("rotated pass");
+    assert_eq!(rotated.len(), 1);
+    assert!(rotated[0].message.contains("post rotation"));
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn file_tail_holds_back_partial_final_line() {
+    let (root, events_db, incidents_db) = temp_db_paths("file-partial");
+    initialize_databases(&events_db, &incidents_db).expect("init dbs");
+    let log_path = root.join("app.log");
+    fs::write(&log_path, "complete line\npartial without newline").expect("write log");
+    let targets = vec![FileTailTarget {
+        path: log_path.clone(),
+        service_id: Some("app".into()),
+        service_id_from_filename: false,
+        multiline_pattern: None,
+    }];
+
+    let first = collect_file_events(&events_db, &targets, false).expect("first pass");
+    assert_eq!(first.len(), 1);
+    assert!(first[0].message.contains("complete line"));
+
+    // Once the partial line is terminated it is emitted exactly once, in full.
+    fs::write(
+        &log_path,
+        "complete line\npartial without newline now finished\n",
+    )
+    .expect("finish partial line");
+    let second = collect_file_events(&events_db, &targets, false).expect("second pass");
+    assert_eq!(second.len(), 1);
+    assert!(second[0]
+        .message
+        .contains("partial without newline now finished"));
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn constant_time_eq_matches_only_identical_bytes() {
+    assert!(constant_time_eq(b"shared-token", b"shared-token"));
+    assert!(!constant_time_eq(b"shared-token", b"shared-tokem"));
+    assert!(!constant_time_eq(b"shared-token", b"shared-token-extra"));
+    assert!(!constant_time_eq(b"", b"shared-token"));
+    assert!(constant_time_eq(b"", b""));
+}

@@ -41,6 +41,11 @@ logs/
 docs/planning/
 deprecated/
 mock/
+# Local scratch / scan output from developer tooling
+.tools/
+*.err
+val_server.*.log
+w7615.*.log
 src/web/frontend/dist/
 src/web/ui_dist/
 inferra-hyperframes/

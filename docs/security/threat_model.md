@@ -19,8 +19,9 @@ This document describes the security posture of Inferra as shipped: a local oper
 
 ## Redaction (AI paths)
 
-- Prompt construction uses structured incident and event payloads; raw log lines are optional and gated by `ai.redact_raw_logs`.
-- Redactors strip common secret patterns (tokens, PEM blocks, AWS-style keys) before any model call. Coverage is pattern-based, not semantic: a novel secret format may leak until a rule is added.
+- Prompt construction uses structured incident and event payloads; verbatim raw log lines are optional and gated by `ai.redact_raw_logs`.
+- Redaction runs on **all** AI-bound free-text before any model call: event messages/summaries are always scrubbed, and workspace raw log lines are scrubbed whenever they are included. The deterministic redactor strips common secret patterns: PEM key/certificate blocks (`-----BEGIN ...-----` … `-----END ...-----`), AWS-style access keys (`AKIA…`) and secret keys in `key=value` context, JWTs (`eyJ…`), URLs with embedded credentials (`scheme://user:pass@host`), `Bearer <token>` values, and `key=value`/`key:value` pairs with sensitive key names (password, token, secret, api_key, session, etc.). Secrets are scrubbed before length truncation so a token straddling the cut point cannot leak.
+- Coverage is pattern-based, not semantic: a novel secret format may leak until a rule is added.
 - **Limits**: redaction does not prove absence of sensitive data; it reduces obvious leakage. Operators should keep models local and restrict who can call the API when auth is enabled.
 
 ## Web UI hardening

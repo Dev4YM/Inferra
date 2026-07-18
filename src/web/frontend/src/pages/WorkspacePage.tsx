@@ -16,7 +16,7 @@ import type {
   WorkspaceRuntimeApp,
   WorkspaceSetupAction,
 } from "@/api";
-import { errorMessage, postJson } from "@/api";
+import { aiRequestTimeoutMs, errorMessage, postJson } from "@/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -522,7 +522,7 @@ function WorkspaceAppDetails({
   const resources = liveResources.data?.resources ?? app.resources ?? null;
   const aiMonitor = useApiMutation(
     async (payload: { question: string; scope: string; mode: Mode; monitor_seconds: number }) =>
-      postJson<InvestigationResponse>("/api/ai/ask", payload),
+      postJson<InvestigationResponse>("/api/ai/ask", payload, { timeoutMs: aiRequestTimeoutMs(payload.monitor_seconds) }),
   );
   const runAiMonitor = useCallback(async () => {
     try {

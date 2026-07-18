@@ -2618,3 +2618,44 @@ fn cached_json_load_serves_concurrent_readers_without_parse_errors() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn load_json_file_treats_empty_or_corrupt_sidecar_as_missing() {
+    let root = temp_dir("sidecar-recover");
+    fs::create_dir_all(&root).expect("create temp dir");
+
+    let empty_path = root.join("scoring_weights.json");
+    fs::write(&empty_path, "").expect("write empty sidecar");
+    let empty = load_json_file_cached::<LearnedScoringWeights>(&empty_path).expect("load empty");
+    assert!(empty.is_none(), "empty sidecar should be treated as missing");
+
+    let corrupt_path = root.join("calibration.json");
+    fs::write(&corrupt_path, "{not-json").expect("write corrupt sidecar");
+    let corrupt = load_json_file_cached::<CalibrationModel>(&corrupt_path).expect("load corrupt");
+    assert!(
+        corrupt.is_none(),
+        "corrupt sidecar should be treated as missing"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn load_json_file_cached_treats_schema_mismatch_sidecar_as_missing() {
+    let root = temp_dir("sidecar-schema-mismatch");
+    fs::create_dir_all(&root).expect("create temp dir");
+
+    // Structurally valid JSON that does not deserialize into the target model
+    // (e.g. a sidecar left over from an older schema). It must be treated as
+    // missing so the scoring path seeds defaults instead of failing with a 500.
+    let mismatched_path = root.join("scoring_weights.json");
+    fs::write(&mismatched_path, "[1, 2, 3]").expect("write mismatched sidecar");
+    let mismatched =
+        load_json_file_cached::<LearnedScoringWeights>(&mismatched_path).expect("load mismatched");
+    assert!(
+        mismatched.is_none(),
+        "schema-mismatched sidecar should be treated as missing, not error"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

@@ -1254,18 +1254,12 @@ fn collector_specs(config: &TomlValue) -> Vec<CollectorSpec> {
         {
             specs.push(CollectorSpec::HostMetrics {
                 poll_interval: poll_interval(table, 10.0),
-                warn_cpu_percent: table
-                    .get("warn_cpu_percent")
-                    .and_then(TomlValue::as_float)
+                warn_cpu_percent: toml_number_f64(table.get("warn_cpu_percent")).unwrap_or(85.0)
+                    as f32,
+                warn_memory_percent: toml_number_f64(table.get("warn_memory_percent"))
                     .unwrap_or(85.0) as f32,
-                warn_memory_percent: table
-                    .get("warn_memory_percent")
-                    .and_then(TomlValue::as_float)
-                    .unwrap_or(85.0) as f32,
-                warn_disk_percent: table
-                    .get("warn_disk_percent")
-                    .and_then(TomlValue::as_float)
-                    .unwrap_or(90.0) as f32,
+                warn_disk_percent: toml_number_f64(table.get("warn_disk_percent")).unwrap_or(90.0)
+                    as f32,
             });
         }
     }
@@ -1281,14 +1275,9 @@ fn collector_specs(config: &TomlValue) -> Vec<CollectorSpec> {
                     .get("top_n")
                     .and_then(TomlValue::as_integer)
                     .unwrap_or(20) as usize,
-                min_cpu_percent: table
-                    .get("min_cpu_percent")
-                    .and_then(TomlValue::as_float)
-                    .unwrap_or(75.0) as f32,
-                min_memory_mb: table
-                    .get("min_memory_mb")
-                    .and_then(TomlValue::as_float)
-                    .unwrap_or(512.0),
+                min_cpu_percent: toml_number_f64(table.get("min_cpu_percent")).unwrap_or(75.0)
+                    as f32,
+                min_memory_mb: toml_number_f64(table.get("min_memory_mb")).unwrap_or(512.0),
                 watch_processes: table
                     .get("watch_processes")
                     .and_then(TomlValue::as_array)
@@ -1596,14 +1585,25 @@ fn string_array(value: Option<&TomlValue>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// Read a numeric config value accepting either a TOML float (`5.0`) or integer
+/// (`5`). TOML treats `5` and `5.0` as distinct types, so `as_float` alone would
+/// silently ignore an integer the operator wrote and fall back to the default.
+fn toml_number_f64(value: Option<&TomlValue>) -> Option<f64> {
+    value.and_then(|value| {
+        value
+            .as_float()
+            .or_else(|| value.as_integer().map(|integer| integer as f64))
+    })
+}
+
 fn poll_interval(table: &toml::map::Map<String, TomlValue>, default_seconds: f64) -> Duration {
-    Duration::from_secs_f64(
-        table
-            .get("poll_interval_seconds")
-            .and_then(TomlValue::as_float)
-            .unwrap_or(default_seconds)
-            .max(0.5),
-    )
+    let seconds = toml_number_f64(table.get("poll_interval_seconds"))
+        // Reject non-finite values (`inf`/`nan` are valid TOML floats) so they
+        // cannot panic `Duration::from_secs_f64`.
+        .filter(|seconds| seconds.is_finite())
+        .unwrap_or(default_seconds)
+        .max(0.5);
+    Duration::from_secs_f64(seconds)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2179,6 +2179,19 @@ async fn run_app_standalone(
     }
 }
 
+/// Length-independent byte comparison to avoid leaking token length or a
+/// prefix-match position via early-return timing.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    let mut diff = left.len() ^ right.len();
+    let max_len = left.len().max(right.len());
+    for idx in 0..max_len {
+        let a = left.get(idx).copied().unwrap_or(0);
+        let b = right.get(idx).copied().unwrap_or(0);
+        diff |= usize::from(a ^ b);
+    }
+    diff == 0
+}
+
 async fn handle_app_standalone_ingest(
     State(state): State<AppStandaloneState>,
     headers: HeaderMap,
@@ -2189,8 +2202,13 @@ async fn handle_app_standalone_ingest(
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default();
-        let expected = format!("Bearer {}", state.shared_token);
-        if auth != expected {
+        let token = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "));
+        let authorized = token
+            .map(|token| constant_time_eq(token.trim().as_bytes(), state.shared_token.as_bytes()))
+            .unwrap_or(false);
+        if !authorized {
             return Err((
                 StatusCode::UNAUTHORIZED,
                 "missing or invalid bearer token".to_string(),
@@ -2792,6 +2810,13 @@ fn collect_syslog_events(
             .unwrap_or(0);
         let metadata = std::fs::metadata(path)
             .with_context(|| format!("read metadata for {}", path.display()))?;
+        // Rotation/truncation guard: if the stored offset now sits beyond the end of
+        // the file, it was rotated or truncated in place. Restart from the beginning
+        // so newly written lines are not skipped until the file grows past the stale
+        // offset again.
+        if offset > metadata.len() {
+            offset = 0;
+        }
         if start_at_end && offset == 0 {
             offset = metadata.len();
         }
@@ -2803,18 +2828,26 @@ fn collect_syslog_events(
         file.seek(SeekFrom::Start(offset))
             .with_context(|| format!("seek syslog file {}", path.display()))?;
         let mut reader = BufReader::new(file);
-        let mut line = String::new();
+        let mut buf: Vec<u8> = Vec::new();
         let mut current_offset = offset;
         loop {
-            line.clear();
+            buf.clear();
             let read = reader
-                .read_line(&mut line)
+                .read_until(b'\n', &mut buf)
                 .with_context(|| format!("read syslog file {}", path.display()))?;
             if read == 0 {
                 break;
             }
+            // Hold back a trailing partial line (no newline yet) so a line still being
+            // written is not emitted early and then re-emitted as a second event.
+            if buf.last() != Some(&b'\n') {
+                break;
+            }
             current_offset += read as u64;
-            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            // Lossy decode keeps a single non-UTF-8 byte from failing the whole poll
+            // (`read_line` would return an error and re-error every interval).
+            let line = String::from_utf8_lossy(&buf);
+            let trimmed = line.trim_end_matches(['\r', '\n']);
             if trimmed.is_empty() {
                 continue;
             }
@@ -2941,6 +2974,12 @@ fn collect_file_events(
             .unwrap_or(0);
         let metadata = std::fs::metadata(&target.path)
             .with_context(|| format!("read metadata for {}", target.path.display()))?;
+        // Rotation/truncation guard: a stored offset past the current end means the
+        // file was rotated or truncated in place, so restart from the beginning
+        // instead of silently skipping every future line.
+        if offset > metadata.len() {
+            offset = 0;
+        }
         if start_at_end && offset == 0 {
             offset = metadata.len();
             store.set_collector_state("file", &key, &offset.to_string(), &now_iso())?;
@@ -2954,19 +2993,31 @@ fn collect_file_events(
         file.seek(SeekFrom::Start(offset))
             .with_context(|| format!("seek tailed file {}", target.path.display()))?;
         let mut reader = BufReader::new(file);
-        let mut line = String::new();
+        let mut buf: Vec<u8> = Vec::new();
+        // `consumed_offset` only advances across fully newline-terminated lines so a
+        // trailing partial line is re-read (not split) on the next poll.
+        let mut consumed_offset = offset;
         let mut current_offset = offset;
         let mut current_message = String::new();
         let mut message_end_offset = offset;
-        while reader
-            .read_line(&mut line)
-            .with_context(|| format!("read tailed file {}", target.path.display()))?
-            > 0
-        {
-            current_offset += line.len() as u64;
-            let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
-            line.clear();
+        loop {
+            buf.clear();
+            let read = reader
+                .read_until(b'\n', &mut buf)
+                .with_context(|| format!("read tailed file {}", target.path.display()))?;
+            if read == 0 {
+                break;
+            }
+            if buf.last() != Some(&b'\n') {
+                // Incomplete final line; leave it for the next poll.
+                break;
+            }
+            current_offset += read as u64;
+            // Lossy decode so a single non-UTF-8 byte cannot fail the entire poll.
+            let decoded = String::from_utf8_lossy(&buf);
+            let trimmed = decoded.trim_end_matches(['\r', '\n']).to_string();
             if trimmed.is_empty() {
+                consumed_offset = current_offset;
                 continue;
             }
             let starts_new = target
@@ -2987,6 +3038,7 @@ fn collect_file_events(
             }
             current_message.push_str(&trimmed);
             message_end_offset = current_offset;
+            consumed_offset = current_offset;
         }
         if !current_message.is_empty() {
             events.push(file_event_record(
@@ -2995,7 +3047,7 @@ fn collect_file_events(
                 message_end_offset,
             ));
         }
-        store.set_collector_state("file", &key, &current_offset.to_string(), &now_iso())?;
+        store.set_collector_state("file", &key, &consumed_offset.to_string(), &now_iso())?;
     }
     Ok(events)
 }

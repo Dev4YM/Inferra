@@ -277,7 +277,7 @@ export function ServiceDetailPage({ mode }: { mode: Mode }) {
           forceInvestigationRun ? `&force=true&run=${forceInvestigationRun}` : ""
         }`
       : null,
-    { deps: [serviceId, mode, forceInvestigationRun] },
+    { deps: [serviceId, mode, forceInvestigationRun], timeoutMs: 180_000 },
   );
   const anomaly = useApiQuery<AnomalyStatus>(serviceId ? `/api/anomaly/${encodeURIComponent(serviceId)}/status` : null, { deps: [serviceId] });
   const topology = useApiQuery<{ edges: TopologyEdge[] }>("/api/topology");

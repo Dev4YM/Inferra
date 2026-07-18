@@ -2864,8 +2864,15 @@ async fn api_otlp_logs(
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .unwrap_or_default();
-        let expected = format!("Bearer {}", ingest.shared_token);
-        if auth != expected {
+        let token = auth
+            .strip_prefix("Bearer ")
+            .or_else(|| auth.strip_prefix("bearer "));
+        let authorized = token
+            .map(|token| {
+                middleware::constant_time_eq(token.trim().as_bytes(), ingest.shared_token.as_bytes())
+            })
+            .unwrap_or(false);
+        if !authorized {
             return (StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response();
         }
     }
@@ -5202,12 +5209,15 @@ fn is_local_base_url(base_url: &str) -> bool {
 
 fn redact_bundle_for_ai(bundle: &JsonValue, config: &TomlValue) -> JsonValue {
     let mut redacted = bundle.clone();
-    if ai_redact_raw_logs(config) {
-        if let Some(events) = redacted.get_mut("events").and_then(JsonValue::as_array_mut) {
-            for event in events.iter_mut() {
-                *event = summarize_event_for_ai(event);
-            }
+    // Event messages are structured content, not "raw logs". They are always
+    // summarized and secret-scrubbed before any model call, regardless of the
+    // `ai.redact_raw_logs` opt-out (which only governs verbatim raw log lines).
+    if let Some(events) = redacted.get_mut("events").and_then(JsonValue::as_array_mut) {
+        for event in events.iter_mut() {
+            *event = summarize_event_for_ai(event);
         }
+    }
+    if ai_redact_raw_logs(config) {
         if let Some(raw_logs) = redacted
             .pointer_mut("/workspace/selected_app_context/raw_logs")
             .and_then(JsonValue::as_array_mut)
@@ -5243,10 +5253,13 @@ fn summarize_event_for_ai(event: &JsonValue) -> JsonValue {
         .and_then(JsonValue::as_str)
         .or_else(|| event.get("summary").and_then(JsonValue::as_str))
         .unwrap_or_default();
-    let summary = if message.len() > 240 {
-        format!("{}...", &message[..237])
+    // Scrub secrets before truncating so a secret that straddles the cut point
+    // cannot leak a partial token to the model.
+    let scrubbed = redact_sensitive_text(message);
+    let summary = if scrubbed.len() > 240 {
+        format!("{}...", safe_truncate(&scrubbed, 237))
     } else {
-        message.to_string()
+        scrubbed
     };
     json!({
         "event_id": event.get("event_id").cloned().unwrap_or(JsonValue::Null),
@@ -5268,11 +5281,14 @@ fn summarize_raw_log_for_ai(log: &JsonValue) -> JsonValue {
         .get("line")
         .and_then(JsonValue::as_str)
         .unwrap_or_default();
-    let summary = mask_sensitive_log_text(if line.len() > 320 {
-        format!("{}...", &line[..317])
+    // Scrub secrets from the full line first, then bound the length so a secret
+    // spanning the truncation boundary cannot leak.
+    let scrubbed = redact_sensitive_text(line);
+    let summary = if scrubbed.len() > 320 {
+        format!("{}...", safe_truncate(&scrubbed, 317))
     } else {
-        line.to_string()
-    });
+        scrubbed
+    };
     let source = log
         .get("source")
         .and_then(JsonValue::as_object)
@@ -5294,32 +5310,272 @@ fn summarize_raw_log_for_ai(log: &JsonValue) -> JsonValue {
     })
 }
 
-fn mask_sensitive_log_text(text: String) -> String {
+/// Truncate `text` to at most `max` bytes without splitting a UTF-8 code point.
+fn safe_truncate(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Deterministically strip common secret patterns from free-form text before it
+/// is sent to a model. Coverage is pattern-based, not semantic:
+/// - PEM blocks (`-----BEGIN ...-----` ... `-----END ...-----`)
+/// - AWS-style access keys (`AKIA` + 16 uppercase/digit chars)
+/// - JWTs (three base64url segments with an `eyJ` header)
+/// - URLs with embedded credentials (`scheme://user:pass@host`)
+/// - `key=value` / `key:value` pairs whose key name looks sensitive, or whose
+///   value looks like an AWS access/secret key or a JWT
+/// - `Bearer <token>` (the token immediately following a `Bearer` word)
+///
+/// Whitespace (including newlines) is preserved so the model still sees line
+/// structure; only the sensitive spans are replaced with `[REDACTED]`.
+fn redact_sensitive_text(input: &str) -> String {
+    let pem_cleaned = redact_pem_blocks(input);
+    let mut out = String::with_capacity(pem_cleaned.len());
     let mut redact_next = false;
-    text.split_whitespace()
-        .map(|token| {
-            if redact_next {
-                redact_next = false;
-                return "[REDACTED]".to_string();
+    for segment in whitespace_segments(&pem_cleaned) {
+        let is_whitespace = segment
+            .chars()
+            .next()
+            .map(char::is_whitespace)
+            .unwrap_or(false);
+        if is_whitespace {
+            out.push_str(segment);
+            continue;
+        }
+        if redact_next {
+            redact_next = false;
+            out.push_str("[REDACTED]");
+            continue;
+        }
+        let (replacement, consume_next) = redact_token(segment);
+        out.push_str(&replacement);
+        redact_next = consume_next;
+    }
+    out
+}
+
+/// Split text into alternating runs of whitespace and non-whitespace, preserving
+/// every original byte so the pieces can be reassembled losslessly.
+fn whitespace_segments(text: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0;
+    let mut current_ws: Option<bool> = None;
+    for (idx, ch) in text.char_indices() {
+        let ws = ch.is_whitespace();
+        match current_ws {
+            None => current_ws = Some(ws),
+            Some(prev) if prev != ws => {
+                segments.push(&text[start..idx]);
+                start = idx;
+                current_ws = Some(ws);
             }
-            let lower = token.to_ascii_lowercase();
-            if contains_sensitive_key(&lower) {
-                if let Some(pos) = token.find('=') {
-                    return format!("{}=[REDACTED]", &token[..pos]);
+            _ => {}
+        }
+    }
+    if start < text.len() {
+        segments.push(&text[start..]);
+    }
+    segments
+}
+
+/// Redact a single non-whitespace token. Returns the (possibly rewritten) token
+/// and whether the *next* token should be fully redacted (the `Bearer <token>`
+/// case).
+fn redact_token(token: &str) -> (String, bool) {
+    if token.eq_ignore_ascii_case("bearer") {
+        return ("Bearer".to_string(), true);
+    }
+    if let Some(masked) = mask_key_value(token) {
+        return (masked, false);
+    }
+    if let Some(masked) = mask_url_credentials(token) {
+        return (masked, false);
+    }
+    (redact_embedded_patterns(token), false)
+}
+
+/// Mask the value of a `key=value` / `key:value` pair when the key name looks
+/// sensitive or the value itself looks like a known secret shape.
+fn mask_key_value(token: &str) -> Option<String> {
+    let eq = token.find('=');
+    let colon = token.find(':');
+    let sep_pos = match (eq, colon) {
+        (Some(e), Some(c)) => e.min(c),
+        (Some(e), None) => e,
+        (None, Some(c)) => c,
+        (None, None) => return None,
+    };
+    let sep = token.as_bytes()[sep_pos] as char;
+    let key = &token[..sep_pos];
+    let value = &token[sep_pos + 1..];
+    if key.is_empty() || value.is_empty() {
+        return None;
+    }
+    if contains_sensitive_key(&key.to_ascii_lowercase()) || value_looks_secret(value) {
+        Some(format!("{key}{sep}[REDACTED]"))
+    } else {
+        None
+    }
+}
+
+/// Mask `user:pass` credentials embedded in a `scheme://user:pass@host` URL.
+fn mask_url_credentials(token: &str) -> Option<String> {
+    let scheme_end = token.find("://")?;
+    let after = scheme_end + 3;
+    let rest = &token[after..];
+    let authority_end = rest
+        .find(|c| c == '/' || c == '?' || c == '#')
+        .unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let at = authority.find('@')?;
+    let userinfo = &authority[..at];
+    if !userinfo.contains(':') {
+        // A bare username with no password is not a credential leak we scrub.
+        return None;
+    }
+    let host_and_rest = &token[after + at..];
+    Some(format!(
+        "{}://[REDACTED]{}",
+        &token[..scheme_end],
+        host_and_rest
+    ))
+}
+
+/// Replace AWS access keys and JWTs that appear anywhere inside a token.
+fn redact_embedded_patterns(token: &str) -> String {
+    let jwt_cleaned = replace_all_matches(token, find_jwt);
+    replace_all_matches(&jwt_cleaned, find_aws_access_key)
+}
+
+fn replace_all_matches(text: &str, finder: fn(&str) -> Option<(usize, usize)>) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((start, end)) = finder(rest) {
+        out.push_str(&rest[..start]);
+        out.push_str("[REDACTED]");
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn value_looks_secret(value: &str) -> bool {
+    looks_like_aws_access_key(value)
+        || looks_like_jwt(value)
+        || looks_like_aws_secret_key(value)
+}
+
+fn looks_like_aws_access_key(text: &str) -> bool {
+    find_aws_access_key(text).is_some()
+}
+
+fn looks_like_jwt(text: &str) -> bool {
+    find_jwt(text).is_some()
+}
+
+/// AWS access key IDs are `AKIA` followed by exactly 16 uppercase/digit chars.
+fn find_aws_access_key(text: &str) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    let mut i = 0;
+    while i + 20 <= bytes.len() {
+        if &bytes[i..i + 4] == b"AKIA" {
+            let prev_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+            let body_ok = bytes[i + 4..i + 20]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+            if prev_boundary && body_ok {
+                return Some((i, i + 20));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// JWT: `eyJ<base64url>.<base64url>.<base64url?>` (signature may be empty).
+fn find_jwt(text: &str) -> Option<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let is_b64url = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let mut i = 0;
+    while i + 3 <= bytes.len() {
+        if &bytes[i..i + 3] == b"eyJ" && (i == 0 || !is_b64url(bytes[i - 1])) {
+            let mut j = i;
+            while j < bytes.len() && is_b64url(bytes[j]) {
+                j += 1;
+            }
+            if j > i + 3 && j < bytes.len() && bytes[j] == b'.' {
+                j += 1;
+                let seg2_start = j;
+                while j < bytes.len() && is_b64url(bytes[j]) {
+                    j += 1;
                 }
-                if let Some(pos) = token.find(':') {
-                    return format!("{}:[REDACTED]", &token[..pos]);
+                if j > seg2_start && j < bytes.len() && bytes[j] == b'.' {
+                    j += 1;
+                    while j < bytes.len() && is_b64url(bytes[j]) {
+                        j += 1;
+                    }
+                    return Some((i, j));
                 }
-                return "[REDACTED]".to_string();
             }
-            if lower == "bearer" {
-                redact_next = true;
-                return "Bearer".to_string();
+        }
+        i += 1;
+    }
+    None
+}
+
+/// AWS secret access keys are 40-char base64 strings. To avoid flagging benign
+/// 40-char hex hashes (e.g. Git SHA-1s), require either mixed case or a base64
+/// special char (`+`/`/`), which real secret keys have but hex never does.
+fn looks_like_aws_secret_key(value: &str) -> bool {
+    let v = value.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
+    if v.len() != 40 {
+        return false;
+    }
+    if !v
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'+')
+    {
+        return false;
+    }
+    let has_upper = v.bytes().any(|b| b.is_ascii_uppercase());
+    let has_lower = v.bytes().any(|b| b.is_ascii_lowercase());
+    let has_special = v.bytes().any(|b| b == b'/' || b == b'+');
+    (has_upper && has_lower) || has_special
+}
+
+/// Redact PEM-encoded key/certificate blocks, including truncated blocks whose
+/// closing marker was cut off (the block is masked through end-of-input).
+fn redact_pem_blocks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(begin) = rest.find("-----BEGIN") {
+        out.push_str(&rest[..begin]);
+        let after_begin = &rest[begin..];
+        if let Some(end_rel) = after_begin.find("-----END") {
+            let after_end = &after_begin[end_rel..];
+            if let Some(close_rel) = after_end[8..].find("-----") {
+                let block_len = end_rel + 8 + close_rel + 5;
+                out.push_str("[REDACTED PEM BLOCK]");
+                rest = &after_begin[block_len..];
+                continue;
             }
-            token.to_string()
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+        }
+        // No proper closing marker (e.g. truncated log line): redact the
+        // remainder so key material cannot leak.
+        out.push_str("[REDACTED PEM BLOCK]");
+        return out;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn contains_sensitive_key(value: &str) -> bool {
@@ -5334,6 +5590,8 @@ fn contains_sensitive_key(value: &str) -> bool {
         "authorization",
         "cookie",
         "session",
+        "private_key",
+        "credential",
     ]
     .iter()
     .any(|needle| value.contains(needle))
@@ -5820,15 +6078,20 @@ async fn proxy_or_static_handler(State(state): State<AppState>, req: Request<Bod
         return (StatusCode::NOT_FOUND, "not found").into_response();
     }
     let req_path = uri.path().trim_start_matches('/');
-    let file_path = state.ui_dist.join(if req_path.is_empty() {
-        "index.html"
+    let file_path = if req_path.is_empty() {
+        Some(state.ui_dist.join("index.html"))
     } else {
-        req_path
-    });
-    if file_path.is_file() {
-        if let Ok(bytes) = tokio::fs::read(&file_path).await {
-            let mime = guess_mime(file_path.extension().and_then(|s| s.to_str()));
-            return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+        // Never join an attacker-controlled request path directly: `..`,
+        // absolute, or drive-prefix components could escape the UI bundle and
+        // read arbitrary files. Suspicious paths fall through to the SPA shell.
+        safe_join_ui_asset(&state.ui_dist, req_path)
+    };
+    if let Some(file_path) = file_path {
+        if file_path.is_file() {
+            if let Ok(bytes) = tokio::fs::read(&file_path).await {
+                let mime = guess_mime(file_path.extension().and_then(|s| s.to_str()));
+                return (StatusCode::OK, [(header::CONTENT_TYPE, mime)], bytes).into_response();
+            }
         }
     }
     let index = state.ui_dist.join("index.html");
@@ -5944,6 +6207,29 @@ async fn ingest_payload(
         "suppressed_duplicates": ingest_result.suppressed_duplicates,
         "suppressed_noise": ingest_result.suppressed_noise,
     }))
+}
+
+/// Safely resolve a request path to a file under `root` for static UI serving.
+///
+/// Only `Normal` path components are accepted; any `ParentDir` (`..`),
+/// `RootDir`, or `Prefix` (e.g. `C:\`) component causes the whole path to be
+/// rejected (returns `None`). This prevents path-traversal reads of files
+/// outside the built UI bundle regardless of how the request path is spelled
+/// (`../`, leading `/`, backslashes, or Windows drive prefixes).
+fn safe_join_ui_asset(root: &Path, req_path: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut safe = PathBuf::new();
+    for component in Path::new(req_path).components() {
+        match component {
+            Component::Normal(part) => safe.push(part),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    if safe.as_os_str().is_empty() {
+        return None;
+    }
+    Some(root.join(safe))
 }
 
 fn guess_mime(ext: Option<&str>) -> HeaderValue {
@@ -6278,6 +6564,32 @@ mod tests {
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[test]
+    fn safe_join_ui_asset_allows_normal_assets() {
+        let root = Path::new("/srv/ui");
+        let resolved = safe_join_ui_asset(root, "assets/app.js").expect("normal asset resolves");
+        assert_eq!(resolved, root.join("assets").join("app.js"));
+    }
+
+    #[test]
+    fn safe_join_ui_asset_rejects_traversal() {
+        let root = Path::new("/srv/ui");
+        assert!(safe_join_ui_asset(root, "../../etc/passwd").is_none());
+        assert!(safe_join_ui_asset(root, "assets/../../secret").is_none());
+        assert!(safe_join_ui_asset(root, "/etc/passwd").is_none());
+        // Encoded traversal stays literal in uri.path(); it must not resolve to
+        // a real parent-dir escape, so a purely-dot path yields nothing.
+        assert!(safe_join_ui_asset(root, ".").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn safe_join_ui_asset_rejects_windows_prefix_and_backslash() {
+        let root = Path::new(r"C:\srv\ui");
+        assert!(safe_join_ui_asset(root, r"C:\Windows\win.ini").is_none());
+        assert!(safe_join_ui_asset(root, r"..\..\Windows\win.ini").is_none());
     }
 
     fn test_root(name: &str) -> PathBuf {
@@ -6747,6 +7059,178 @@ redact_raw_logs = true
         assert!(!summary.contains("hunter2"));
         assert!(!summary.contains("abc123"));
         assert!(raw_logs[0].get("line").is_none());
+    }
+
+    #[test]
+    fn redact_strips_pem_private_key_blocks() {
+        let text = "before -----BEGIN RSA PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\nAbCdEf==\n-----END RSA PRIVATE KEY----- after";
+        let redacted = redact_sensitive_text(text);
+        assert_eq!(redacted, "before [REDACTED PEM BLOCK] after");
+        assert!(!redacted.contains("MIIEvQ"));
+        assert!(!redacted.contains("PRIVATE KEY"));
+    }
+
+    #[test]
+    fn redact_strips_truncated_pem_block_through_end() {
+        // A PEM header with no closing marker (e.g. a truncated log line) must
+        // still be masked so key material cannot leak.
+        let text = "key: -----BEGIN CERTIFICATE-----\nMIIC...cut";
+        let redacted = redact_sensitive_text(text);
+        assert!(redacted.starts_with("key: [REDACTED PEM BLOCK]"));
+        assert!(!redacted.contains("MIIC"));
+    }
+
+    #[test]
+    fn redact_strips_aws_access_key_id() {
+        let redacted = redact_sensitive_text("using key AKIAIOSFODNN7EXAMPLE for upload");
+        assert_eq!(redacted, "using key [REDACTED] for upload");
+        assert!(!redacted.contains("AKIA"));
+    }
+
+    #[test]
+    fn redact_strips_aws_access_key_in_parens() {
+        let redacted = redact_sensitive_text("(AKIAIOSFODNN7EXAMPLE)");
+        assert_eq!(redacted, "([REDACTED])");
+    }
+
+    #[test]
+    fn redact_strips_aws_secret_key_in_key_value_context() {
+        let redacted =
+            redact_sensitive_text("aws_secret_access_key=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+        assert_eq!(redacted, "aws_secret_access_key=[REDACTED]");
+        assert!(!redacted.contains("wJalr"));
+    }
+
+    #[test]
+    fn redact_strips_aws_secret_value_even_with_nonsensitive_key() {
+        // Value shape alone is enough in key=value context.
+        let redacted = redact_sensitive_text("blob=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY");
+        assert_eq!(redacted, "blob=[REDACTED]");
+    }
+
+    #[test]
+    fn redact_strips_jwt_tokens() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N";
+        let redacted = redact_sensitive_text(&format!("token {jwt} end"));
+        assert_eq!(redacted, "token [REDACTED] end");
+        assert!(!redacted.contains("eyJ"));
+    }
+
+    #[test]
+    fn redact_strips_url_embedded_credentials() {
+        let redacted =
+            redact_sensitive_text("connecting to postgres://admin:s3cr3tP4ss@db.internal:5432/app");
+        assert_eq!(
+            redacted,
+            "connecting to postgres://[REDACTED]@db.internal:5432/app"
+        );
+        assert!(!redacted.contains("s3cr3tP4ss"));
+    }
+
+    #[test]
+    fn redact_masks_bearer_token() {
+        let redacted = redact_sensitive_text("Authorization: Bearer abc.def.ghi rest");
+        assert_eq!(redacted, "Authorization: Bearer [REDACTED] rest");
+        assert!(!redacted.contains("abc.def.ghi"));
+    }
+
+    #[test]
+    fn redact_masks_sensitive_key_names() {
+        assert_eq!(redact_sensitive_text("password=hunter2"), "password=[REDACTED]");
+        assert_eq!(redact_sensitive_text("api_key=abc123"), "api_key=[REDACTED]");
+        assert_eq!(redact_sensitive_text("token:secret"), "token:[REDACTED]");
+        assert_eq!(
+            redact_sensitive_text("session=deadbeef"),
+            "session=[REDACTED]"
+        );
+    }
+
+    #[test]
+    fn redact_preserves_newlines_and_structure() {
+        let text = "line one\nline two\tindented";
+        assert_eq!(redact_sensitive_text(text), text);
+    }
+
+    #[test]
+    fn redact_leaves_normal_log_text_untouched() {
+        let samples = [
+            "GET /api/health 200 12ms",
+            "processed 42 records in 1.3s",
+            "connecting to postgres://db.internal:5432/app",
+            "user alice logged in from 10.0.0.5",
+            "elapsed=1234ms status=ok retries=3",
+            "commit=da39a3ee5e6b4b0d3255bfef95601890afd80709 built",
+            "timestamp=2026-05-14T00:00:00Z level=info",
+            "url=https://example.com/path?q=1",
+        ];
+        for sample in samples {
+            assert_eq!(
+                redact_sensitive_text(sample),
+                sample,
+                "normal text was mangled: {sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_does_not_flag_hex_sha_in_key_value() {
+        // 40-char lowercase hex (Git SHA-1) must not be treated as an AWS secret.
+        let text = "commit=da39a3ee5e6b4b0d3255bfef95601890afd80709";
+        assert_eq!(redact_sensitive_text(text), text);
+    }
+
+    #[test]
+    fn redact_handles_multiple_patterns_in_one_line() {
+        let text = "AKIAIOSFODNN7EXAMPLE at db://u:p@h with token=abc";
+        let redacted = redact_sensitive_text(text);
+        assert_eq!(redacted, "[REDACTED] at db://[REDACTED]@h with token=[REDACTED]");
+    }
+
+    #[test]
+    fn summarize_event_scrubs_secrets_in_message() {
+        let event = json!({
+            "event_id": "evt-1",
+            "message": "login failed AKIAIOSFODNN7EXAMPLE password=hunter2",
+        });
+        let summarized = summarize_event_for_ai(&event);
+        let summary = summarized
+            .get("summary")
+            .and_then(JsonValue::as_str)
+            .expect("summary");
+        assert!(!summary.contains("AKIA"));
+        assert!(!summary.contains("hunter2"));
+        assert!(summary.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn redacted_bundle_scrubs_event_messages() {
+        let config: TomlValue = "[ai]\nredact_raw_logs = true\n"
+            .parse()
+            .expect("parse config");
+        let bundle = json!({
+            "events": [{
+                "event_id": "evt-1",
+                "message": "boom AKIAIOSFODNN7EXAMPLE token=abc123",
+                "severity": "error",
+            }]
+        });
+        let redacted = redact_bundle_for_ai(&bundle, &config);
+        let summary = redacted
+            .pointer("/events/0/summary")
+            .and_then(JsonValue::as_str)
+            .expect("event summary");
+        assert!(!summary.contains("AKIA"));
+        assert!(!summary.contains("abc123"));
+    }
+
+    #[test]
+    fn safe_truncate_respects_char_boundaries() {
+        let text = "aé—b"; // 'é' is 2 bytes, '—' is 3 bytes
+        // Requesting a cut inside a multibyte char must not panic and must back
+        // off to a valid boundary.
+        let truncated = safe_truncate(text, 2);
+        assert!(text.starts_with(truncated));
+        assert!(text.is_char_boundary(truncated.len()));
     }
 
     async fn get_json(app: Router, path: &str) -> JsonValue {

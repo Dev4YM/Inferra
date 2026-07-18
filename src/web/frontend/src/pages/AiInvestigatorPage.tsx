@@ -4,7 +4,7 @@ import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 
 import type { AiDoctorResponse, AiGeneration, AiGenerationsResponse, IncidentRow, InvestigationResponse, ServiceRow } from "@/api";
-import { errorMessage, fetchJson, postInvestigateStream, postJson } from "@/api";
+import { aiRequestTimeoutMs, errorMessage, fetchJson, postInvestigateStream, postJson } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -41,11 +41,14 @@ export function AiInvestigatorPage({ mode }: { mode: Mode }) {
   );
   const askMutation = useApiMutation(
     async (payload: { question: string; scope: string; mode: Mode; monitor_seconds: number }) =>
-      postJson<InvestigationResponse>("/api/ai/ask", payload),
+      postJson<InvestigationResponse>("/api/ai/ask", payload, { timeoutMs: aiRequestTimeoutMs(payload.monitor_seconds) }),
   );
   const reportMutation = useApiMutation(
     async ({ incidentId, monitor_seconds }: { incidentId: string; monitor_seconds: number }) =>
-      fetchJson<InvestigationResponse>(`/api/ai/report/${encodeURIComponent(incidentId)}?mode=${mode}&monitor_seconds=${monitor_seconds}`),
+      fetchJson<InvestigationResponse>(
+        `/api/ai/report/${encodeURIComponent(incidentId)}?mode=${mode}&monitor_seconds=${monitor_seconds}`,
+        { timeoutMs: aiRequestTimeoutMs(monitor_seconds) },
+      ),
   );
 
   const ask = useCallback(async () => {
@@ -133,6 +136,8 @@ export function AiInvestigatorPage({ mode }: { mode: Mode }) {
     }
     void ask();
   }, [ask, askStream, runReport, scope]);
+
+  useEffect(() => () => streamAbortRef.current?.abort(), []);
 
   useEffect(() => {
     const incident = searchParams.get("incident");
