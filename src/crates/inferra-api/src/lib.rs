@@ -220,6 +220,8 @@ pub struct AppState {
     pub ui_dist: PathBuf,
     pub rate_limits: Arc<middleware::RateLimitState>,
     pub last_prune: Arc<RwLock<Option<LastPruneMeta>>>,
+    pub snapshot_worker: SnapshotWorker,
+    pub ai_probe: Arc<AiProbeCache>,
 }
 
 /// Last-prune metadata tracked by the periodic retention task (architecture 3.1) and
@@ -228,6 +230,140 @@ pub struct AppState {
 pub struct LastPruneMeta {
     pub at: String,
     pub rows_removed: i64,
+}
+
+/// Fire-and-forget UI snapshot writer: one dedicated OS thread consumes
+/// snapshot jobs from a channel, so request handlers never block on the
+/// SQLite write and the tokio runtime never has to wait on a detached task
+/// at shutdown (the thread exits once the last `AppState` clone is dropped;
+/// on process exit the OS reaps it). Persistence failures are logged at warn
+/// level instead of being silently dropped.
+#[derive(Clone)]
+pub struct SnapshotWorker {
+    sender: std::sync::mpsc::Sender<SnapshotJob>,
+}
+
+struct SnapshotJob {
+    paths: Arc<Paths>,
+    data_type: &'static str,
+    payload: JsonValue,
+}
+
+impl SnapshotWorker {
+    fn spawn() -> Self {
+        let (sender, receiver) = std::sync::mpsc::channel::<SnapshotJob>();
+        let spawned = std::thread::Builder::new()
+            .name("inferra-ui-snapshots".into())
+            .spawn(move || {
+                while let Ok(job) = receiver.recv() {
+                    if let Err(error) = persist_ui_snapshot(
+                        job.paths.as_ref(),
+                        job.data_type,
+                        &job.payload,
+                        UI_SNAPSHOT_SOURCE_CORE,
+                        None,
+                    ) {
+                        tracing::warn!(
+                            error = %error,
+                            data_type = job.data_type,
+                            "ui snapshot persistence failed"
+                        );
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            // Sends will fail on the dropped receiver and be logged per job.
+            tracing::warn!(error = %error, "ui snapshot worker thread failed to start");
+        }
+        Self { sender }
+    }
+
+    /// Queue a best-effort snapshot write; never blocks the caller.
+    fn enqueue(&self, paths: Arc<Paths>, data_type: &'static str, payload: JsonValue) {
+        let job = SnapshotJob {
+            paths,
+            data_type,
+            payload,
+        };
+        if self.sender.send(job).is_err() {
+            tracing::warn!(
+                data_type,
+                "ui snapshot worker unavailable; snapshot dropped"
+            );
+        }
+    }
+}
+
+/// TTL for the cached status-purpose AI provider probe. Keeps GET
+/// /api/overview off the live Ollama HTTP probe (up to 5s connect timeout)
+/// on every request while still reflecting provider changes quickly.
+const AI_PROBE_CACHE_TTL: Duration = Duration::from_secs(20);
+
+#[derive(Clone)]
+struct CachedAiProbe {
+    probe: AiProviderProbe,
+    fetched_at: Instant,
+    /// Serialized `[ai]` config section; a config edit invalidates the entry.
+    config_key: String,
+}
+
+/// Stale-while-revalidate cache for the AI provider status probe. Fresh
+/// entries are served directly; expired entries are served stale while a
+/// single background task refreshes them, so the overview hot path never
+/// stalls on an unreachable Ollama (worst case: one inline probe on cold
+/// start or after a config change).
+#[derive(Default)]
+pub struct AiProbeCache {
+    status: RwLock<Option<CachedAiProbe>>,
+    refreshing: std::sync::atomic::AtomicBool,
+}
+
+fn ai_probe_config_key(config: &TomlValue) -> String {
+    config
+        .get("ai")
+        .map(ToString::to_string)
+        .unwrap_or_default()
+}
+
+/// Status-purpose AI provider probe served from `AiProbeCache` (see the cache
+/// docs for the freshness/staleness rules).
+async fn cached_status_probe(state: &AppState, config: &TomlValue) -> AiProviderProbe {
+    use std::sync::atomic::Ordering;
+    let key = ai_probe_config_key(config);
+    let cached = state.ai_probe.status.read().await.clone();
+    match cached {
+        Some(entry) if entry.config_key == key => {
+            if entry.fetched_at.elapsed() < AI_PROBE_CACHE_TTL {
+                return entry.probe;
+            }
+            // Serve the stale probe immediately; refresh in the background
+            // (single-flight so concurrent requests spawn one refresh).
+            if !state.ai_probe.refreshing.swap(true, Ordering::AcqRel) {
+                let state = state.clone();
+                let config = config.clone();
+                tokio::spawn(async move {
+                    let probe = probe_ai_provider(&config, AiProbePurpose::Status).await;
+                    *state.ai_probe.status.write().await = Some(CachedAiProbe {
+                        probe,
+                        fetched_at: Instant::now(),
+                        config_key: ai_probe_config_key(&config),
+                    });
+                    state.ai_probe.refreshing.store(false, Ordering::Release);
+                });
+            }
+            entry.probe
+        }
+        _ => {
+            // Cold start or config change: one inline probe fills the cache.
+            let probe = probe_ai_provider(config, AiProbePurpose::Status).await;
+            *state.ai_probe.status.write().await = Some(CachedAiProbe {
+                probe: probe.clone(),
+                fetched_at: Instant::now(),
+                config_key: key,
+            });
+            probe
+        }
+    }
 }
 
 #[derive(Default)]
@@ -394,24 +530,64 @@ fn resolve_bind_addr(host: &str, port: u16) -> Result<std::net::SocketAddr> {
     Ok(addr)
 }
 
-/// Create a listening `socket2::Socket` with `SO_REUSEADDR` enabled so the
-/// configured port can be rebound immediately after an unclean shutdown
-/// (architecture: bind with address reuse). Binds only to the resolved
-/// `addr` (the configured host), never broadening network exposure.
-/// `SO_REUSEADDR` must be set before `bind` to take effect.
+/// Create the listening `socket2::Socket` with platform-appropriate
+/// address-reuse semantics set before `bind` (architecture: bind with address
+/// reuse). Binds only to the resolved `addr` (the configured host), never
+/// broadening network exposure.
+///
+/// - Unix: `SO_REUSEADDR`, so the configured port can be rebound immediately
+///   after an unclean shutdown leaves a socket in TIME_WAIT.
+/// - Windows: `SO_REUSEADDR` has hijack semantics there — it would let any
+///   other local process bind the same port out from under a running server.
+///   `SO_EXCLUSIVEADDRUSE` is set instead so no other socket (even one using
+///   `SO_REUSEADDR`) can bind the port while the server holds it.
 fn reuseaddr_socket(addr: std::net::SocketAddr) -> Result<socket2::Socket> {
     let domain = socket2::Domain::for_address(addr);
     let socket = socket2::Socket::new(domain, socket2::Type::STREAM, None)?;
+    #[cfg(unix)]
     socket.set_reuse_address(true)?;
+    #[cfg(windows)]
+    set_exclusive_addr_use(&socket)?;
     socket.bind(&socket2::SockAddr::from(addr))?;
     socket.listen(1024)?;
     Ok(socket)
 }
 
+/// Enable `SO_EXCLUSIVEADDRUSE` (Windows-only; socket2 does not expose it) so
+/// another local process cannot steal the listening port by re-binding it
+/// with `SO_REUSEADDR`. Must be set before `bind` to take effect.
+#[cfg(windows)]
+fn set_exclusive_addr_use(socket: &socket2::Socket) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    // Values from <winsock2.h>: SOL_SOCKET = 0xFFFF and SO_EXCLUSIVEADDRUSE
+    // is defined as ((int)(~SO_REUSEADDR)) with SO_REUSEADDR = 0x0004.
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_EXCLUSIVEADDRUSE: i32 = !0x0004;
+    #[link(name = "ws2_32")]
+    extern "system" {
+        fn setsockopt(s: usize, level: i32, optname: i32, optval: *const u8, optlen: i32) -> i32;
+    }
+    let enabled: i32 = 1;
+    let result = unsafe {
+        setsockopt(
+            socket.as_raw_socket() as usize,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&enabled as *const i32).cast::<u8>(),
+            std::mem::size_of::<i32>() as i32,
+        )
+    };
+    if result == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 /// Build a non-blocking `tokio::net::TcpListener` bound to `host:port` with
-/// `SO_REUSEADDR` enabled. Lets a fresh server reclaim its configured port
-/// even if a previous (force-killed) instance left an orphaned LISTEN socket
-/// owned by a dead PID.
+/// platform address-reuse semantics (`SO_REUSEADDR` on unix so a fresh server
+/// reclaims its configured port after an unclean shutdown;
+/// `SO_EXCLUSIVEADDRUSE` on Windows so another process cannot hijack it).
 fn build_reuse_listener(host: &str, port: u16) -> Result<tokio::net::TcpListener> {
     let addr = resolve_bind_addr(host, port)?;
     let socket = reuseaddr_socket(addr)?;
@@ -456,6 +632,8 @@ where
         ui_dist,
         rate_limits: Arc::new(middleware::RateLimitState::new(chat_rate, explain_rate)),
         last_prune: Arc::new(RwLock::new(None)),
+        snapshot_worker: SnapshotWorker::spawn(),
+        ai_probe: Arc::new(AiProbeCache::default()),
     };
     if collectors_auto_start {
         state
@@ -666,17 +844,41 @@ async fn api_health(State(state): State<AppState>) -> Json<JsonValue> {
 async fn api_get_config(State(state): State<AppState>) -> Json<ConfigResponse> {
     let cfg = state.config.read().await;
     let config_json = config_to_json(&cfg);
-    let _ = persist_ui_snapshot(
-        state.paths.as_ref(),
-        SNAPSHOT_SETTINGS,
-        &config_json,
-        UI_SNAPSHOT_SOURCE_CORE,
-        None,
-    );
+    state
+        .snapshot_worker
+        .enqueue(state.paths.clone(), SNAPSHOT_SETTINGS, config_json.clone());
     Json(ConfigResponse {
         config: config_json,
         applied: None,
     })
+}
+
+/// `[server]` keys that control network exposure and authentication. They
+/// must never change via the HTTP API itself — a compromised or rebound page
+/// could otherwise switch off the loopback/auth protections. They only change
+/// via the on-disk config file or the CLI.
+const SECURITY_LOCKED_SERVER_KEYS: &[&str] =
+    &["require_loopback", "auth_token_env", "host", "port"];
+
+/// Security-locked `[server]` keys that a config PUT body would modify
+/// (present in the patch with a value different from the current config).
+fn security_locked_key_changes(current: &TomlValue, body: &JsonValue) -> Vec<&'static str> {
+    // Mirror apply_config_put: the patch is `body.config` when wrapped.
+    let patch = body.get("config").unwrap_or(body);
+    let Some(server_patch) = patch.get("server").and_then(JsonValue::as_object) else {
+        return Vec::new();
+    };
+    let current_json = config_to_json(current);
+    let current_server = current_json.get("server");
+    SECURITY_LOCKED_SERVER_KEYS
+        .iter()
+        .copied()
+        .filter(|key| {
+            server_patch
+                .get(*key)
+                .is_some_and(|proposed| current_server.and_then(|s| s.get(*key)) != Some(proposed))
+        })
+        .collect()
 }
 
 async fn api_put_config(
@@ -684,6 +886,18 @@ async fn api_put_config(
     Json(body): Json<JsonValue>,
 ) -> Result<Json<ConfigResponse>, (StatusCode, String)> {
     let base = state.config.read().await.clone();
+    // Security-relevant server settings cannot be weakened over HTTP; they
+    // only change via the on-disk config file or CLI.
+    let locked = security_locked_key_changes(&base, &body);
+    if !locked.is_empty() {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "server.{} cannot be changed via the HTTP API; edit the config file or use the CLI instead",
+                locked.join(", server.")
+            ),
+        ));
+    }
     let new_cfg = apply_config_put(base, &body)
         .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
     let new_root = resolve_data_dir(&state.paths.config_path, &new_cfg)
@@ -724,7 +938,10 @@ async fn api_overview(
     State(state): State<AppState>,
 ) -> Result<Json<OverviewResponse>, (StatusCode, String)> {
     let cfg = state.config.read().await.clone();
-    let probe = probe_ai_provider(&cfg, AiProbePurpose::Status).await;
+    // Served from a short-TTL cache (stale-while-revalidate) so the overview
+    // hot path never blocks on a live Ollama probe when the provider is slow
+    // or down.
+    let probe = cached_status_probe(&state, &cfg).await;
     let signals = OverviewRuntimeSignals {
         ai_available: Some(probe.available),
         ai_reason: probe.reason.clone(),
@@ -744,20 +961,12 @@ async fn api_overview(
     .await
     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    let paths_for_snapshot = state.paths.clone();
     let overview_json = serde_json::to_value(&overview).unwrap_or_else(|_| json!({}));
-    // Fire-and-forget snapshot persistence on a detached OS thread so the
-    // tokio runtime does not wait for it on shutdown (which would hang the
-    // test runner at exit). The snapshot is best-effort and transactional.
-    std::thread::spawn(move || {
-        let _ = persist_ui_snapshot(
-            paths_for_snapshot.as_ref(),
-            SNAPSHOT_OVERVIEW,
-            &overview_json,
-            UI_SNAPSHOT_SOURCE_CORE,
-            None,
-        );
-    });
+    // Fire-and-forget snapshot persistence via the dedicated worker thread
+    // (best-effort, logged on failure, never blocks the request or shutdown).
+    state
+        .snapshot_worker
+        .enqueue(state.paths.clone(), SNAPSHOT_OVERVIEW, overview_json);
     Ok(Json(overview))
 }
 
@@ -776,16 +985,24 @@ async fn api_metrics(State(state): State<AppState>) -> Response {
         )
             .into_response();
     }
-    let event_count = EventsStore::open(&state.paths.events_db)
-        .ok()
-        .flatten()
-        .and_then(|store| store.count_events().ok())
-        .unwrap_or(0);
-    let active_incidents = IncidentsStore::open(&state.paths.incidents_db)
-        .ok()
-        .flatten()
-        .and_then(|store| store.active_incident_count().ok())
-        .unwrap_or(0);
+    // SQLite counters run off the async worker (blocking I/O); failures keep
+    // the previous best-effort zero defaults.
+    let paths = state.paths.clone();
+    let (event_count, active_incidents) = tokio::task::spawn_blocking(move || {
+        let event_count = EventsStore::open(&paths.events_db)
+            .ok()
+            .flatten()
+            .and_then(|store| store.count_events().ok())
+            .unwrap_or(0);
+        let active_incidents = IncidentsStore::open(&paths.incidents_db)
+            .ok()
+            .flatten()
+            .and_then(|store| store.active_incident_count().ok())
+            .unwrap_or(0);
+        (event_count, active_incidents)
+    })
+    .await
+    .unwrap_or((0, 0));
     let queue_depth = state.collectors.queue_depth();
     let ex_ok = export_sink::EXPORT_BATCHES_SUCCESS.load(std::sync::atomic::Ordering::Relaxed);
     let ex_fail = export_sink::EXPORT_BATCHES_FAILED.load(std::sync::atomic::Ordering::Relaxed);
@@ -810,6 +1027,28 @@ async fn api_metrics(State(state): State<AppState>) -> Response {
         .into_response()
 }
 
+/// Run blocking store work off the tokio worker threads (rusqlite I/O must
+/// never run inline on async handlers). Join and store errors map to 500;
+/// error messages containing "not found" / "missing" (the crate's own store
+/// and row lookup failures) map to 404, matching `api_incident_detail`.
+async fn run_store_blocking<T, F>(work: F) -> Result<T, (StatusCode, String)>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+        .map_err(|error| {
+            let message = error.to_string();
+            if message.contains("not found") || message.contains("missing") {
+                (StatusCode::NOT_FOUND, message)
+            } else {
+                (StatusCode::INTERNAL_SERVER_ERROR, message)
+            }
+        })
+}
+
 async fn api_events(
     State(state): State<AppState>,
     Query(params): Query<std::collections::HashMap<String, String>>,
@@ -819,15 +1058,15 @@ async fn api_events(
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(100)
         .clamp(1, 500);
-    let store = EventsStore::open(&state.paths.events_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let events = if let Some(store) = store {
-        store
-            .latest_events(limit)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    } else {
-        vec![]
-    };
+    let paths = state.paths.clone();
+    let events = run_store_blocking(move || {
+        Ok(if let Some(store) = EventsStore::open(&paths.events_db)? {
+            store.latest_events(limit)?
+        } else {
+            vec![]
+        })
+    })
+    .await?;
     Ok(Json(json!({ "events": events })))
 }
 
@@ -835,13 +1074,15 @@ async fn api_event_detail(
     State(state): State<AppState>,
     AxumPath(event_id): AxumPath<String>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    let store = EventsStore::open(&state.paths.events_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Event store not found".to_string()))?;
-    let event = store
-        .get_event(&event_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Event not found".to_string()))?;
+    let paths = state.paths.clone();
+    let event = run_store_blocking(move || {
+        let store = EventsStore::open(&paths.events_db)?
+            .ok_or_else(|| anyhow::anyhow!("Event store not found"))?;
+        store
+            .get_event(&event_id)?
+            .ok_or_else(|| anyhow::anyhow!("Event not found"))
+    })
+    .await?;
     Ok(Json(json!({ "event": event })))
 }
 
@@ -855,12 +1096,14 @@ async fn api_anomaly_status(
         .and_then(|value| value.parse::<i64>().ok())
         .unwrap_or(24)
         .clamp(1, 168);
-    let store = EventsStore::open(&state.paths.events_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Event store not found".to_string()))?;
-    let events = store
-        .events_for_service(&service_id, 500)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let paths = state.paths.clone();
+    let service_for_query = service_id.clone();
+    let events = run_store_blocking(move || {
+        let store = EventsStore::open(&paths.events_db)?
+            .ok_or_else(|| anyhow::anyhow!("Event store not found"))?;
+        store.events_for_service(&service_for_query, 500)
+    })
+    .await?;
     let event_count = events.len();
     let mut severity_buckets = std::collections::BTreeMap::<String, i64>::new();
     let mut error_count = 0i64;
@@ -915,26 +1158,27 @@ async fn api_logs(
         .map(|value| value.clamp(0, 4));
     let cfg = state.config.read().await.clone();
     let retention = storage_retention_hours(&cfg);
-    let store = EventsStore::open(&state.paths.events_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let logs = if let Some(store) = store {
-        store
-            .query_logs(&LogsQuery {
-                limit,
-                retention_hours: retention,
-                service_id: params.get("service").cloned(),
-                min_severity: severity,
-                search: params.get("search").or_else(|| params.get("q")).cloned(),
-                source_type: params.get("source_type").cloned(),
-                trace_id: params.get("trace_id").cloned(),
-                attr_key: params.get("attr_key").cloned(),
-                attr_value: params.get("attr_value").cloned(),
-                ..Default::default()
-            })
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    } else {
-        vec![]
+    let query = LogsQuery {
+        limit,
+        retention_hours: retention,
+        service_id: params.get("service").cloned(),
+        min_severity: severity,
+        search: params.get("search").or_else(|| params.get("q")).cloned(),
+        source_type: params.get("source_type").cloned(),
+        trace_id: params.get("trace_id").cloned(),
+        attr_key: params.get("attr_key").cloned(),
+        attr_value: params.get("attr_value").cloned(),
+        ..Default::default()
     };
+    let paths = state.paths.clone();
+    let logs = run_store_blocking(move || {
+        Ok(if let Some(store) = EventsStore::open(&paths.events_db)? {
+            store.query_logs(&query)?
+        } else {
+            vec![]
+        })
+    })
+    .await?;
     Ok(Json(json!({ "logs": logs, "limit": limit })))
 }
 
@@ -971,15 +1215,15 @@ async fn api_logs_v2(
         attr_key: params.get("attr_key").cloned(),
         attr_value: params.get("attr_value").cloned(),
     };
-    let store = EventsStore::open(&state.paths.events_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let items = if let Some(store) = store {
-        store
-            .query_logs(&query)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    } else {
-        vec![]
-    };
+    let paths = state.paths.clone();
+    let items = run_store_blocking(move || {
+        Ok(if let Some(store) = EventsStore::open(&paths.events_db)? {
+            store.query_logs(&query)?
+        } else {
+            vec![]
+        })
+    })
+    .await?;
     let next_cursor = if items.len() == limit {
         items.last().map(|row| {
             json!({
@@ -1028,21 +1272,18 @@ async fn api_trace_timeline(
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(500)
         .clamp(1, 2000);
-    let store = EventsStore::open(&state.paths.events_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let items = if let Some(store) = store {
-        store
-            .query_trace_timeline(
-                &trace_id,
-                limit,
-                retention,
-                params.get("start").cloned(),
-                params.get("end").cloned(),
-            )
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    } else {
-        vec![]
-    };
+    let paths = state.paths.clone();
+    let trace_for_query = trace_id.clone();
+    let start = params.get("start").cloned();
+    let end = params.get("end").cloned();
+    let items = run_store_blocking(move || {
+        Ok(if let Some(store) = EventsStore::open(&paths.events_db)? {
+            store.query_trace_timeline(&trace_for_query, limit, retention, start, end)?
+        } else {
+            vec![]
+        })
+    })
+    .await?;
     let count = items.len();
     Ok(Json(json!({
         "trace_id": trace_id,
@@ -1129,27 +1370,19 @@ async fn api_incident_events(
     State(state): State<AppState>,
     AxumPath(incident_id): AxumPath<String>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    let incidents = IncidentsStore::open(&state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                "Incident store not found".to_string(),
-            )
-        })?;
-    let events = EventsStore::open(&state.paths.events_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Event store not found".to_string()))?;
-    incidents
-        .get_incident(&incident_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Incident not found".to_string()))?;
-    let event_ids = incidents
-        .incident_event_ids(&incident_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let event_rows = events
-        .get_events(&event_ids)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let paths = state.paths.clone();
+    let event_rows = run_store_blocking(move || {
+        let incidents = IncidentsStore::open(&paths.incidents_db)?
+            .ok_or_else(|| anyhow::anyhow!("Incident store not found"))?;
+        let events = EventsStore::open(&paths.events_db)?
+            .ok_or_else(|| anyhow::anyhow!("Event store not found"))?;
+        incidents
+            .get_incident(&incident_id)?
+            .ok_or_else(|| anyhow::anyhow!("Incident not found"))?;
+        let event_ids = incidents.incident_event_ids(&incident_id)?;
+        events.get_events(&event_ids)
+    })
+    .await?;
     Ok(Json(json!({ "events": event_rows })))
 }
 
@@ -1173,24 +1406,6 @@ async fn api_incident_logs(
     let search = params.get("search").cloned();
     let fts_query = params.get("q").cloned();
     let trace_id = params.get("trace_id").cloned();
-    let incidents = IncidentsStore::open(&state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                "Incident store not found".to_string(),
-            )
-        })?;
-    let events = EventsStore::open(&state.paths.events_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Event store not found".to_string()))?;
-    let incident = incidents
-        .get_incident(&incident_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Incident not found".to_string()))?;
-    let event_ids = incidents
-        .incident_event_ids(&incident_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let mut base_query = LogsQuery {
         limit,
         retention_hours: retention,
@@ -1208,18 +1423,27 @@ async fn api_incident_logs(
         attr_value: params.get("attr_value").cloned(),
         ..Default::default()
     };
-    let logs = if !event_ids.is_empty() {
-        events
-            .query_logs_for_event_ids(&event_ids, &base_query)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    } else {
-        if base_query.service_id.is_none() && !incident.primary_service.trim().is_empty() {
-            base_query.service_id = Some(incident.primary_service.clone());
+    let paths = state.paths.clone();
+    let incident_for_query = incident_id.clone();
+    let logs = run_store_blocking(move || {
+        let incidents = IncidentsStore::open(&paths.incidents_db)?
+            .ok_or_else(|| anyhow::anyhow!("Incident store not found"))?;
+        let events = EventsStore::open(&paths.events_db)?
+            .ok_or_else(|| anyhow::anyhow!("Event store not found"))?;
+        let incident = incidents
+            .get_incident(&incident_for_query)?
+            .ok_or_else(|| anyhow::anyhow!("Incident not found"))?;
+        let event_ids = incidents.incident_event_ids(&incident_for_query)?;
+        if !event_ids.is_empty() {
+            Ok(events.query_logs_for_event_ids(&event_ids, &base_query)?)
+        } else {
+            if base_query.service_id.is_none() && !incident.primary_service.trim().is_empty() {
+                base_query.service_id = Some(incident.primary_service.clone());
+            }
+            Ok(events.query_logs(&base_query)?)
         }
-        events
-            .query_logs(&base_query)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    };
+    })
+    .await?;
     let next_cursor = if logs.len() == limit {
         logs.last().map(|row| {
             json!({
@@ -1243,21 +1467,16 @@ async fn api_incident_hypotheses(
     State(state): State<AppState>,
     AxumPath(incident_id): AxumPath<String>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    let incidents = IncidentsStore::open(&state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                "Incident store not found".to_string(),
-            )
-        })?;
-    incidents
-        .get_incident(&incident_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Incident not found".to_string()))?;
-    let hypotheses = incidents
-        .hypotheses(&incident_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let paths = state.paths.clone();
+    let hypotheses = run_store_blocking(move || {
+        let incidents = IncidentsStore::open(&paths.incidents_db)?
+            .ok_or_else(|| anyhow::anyhow!("Incident store not found"))?;
+        incidents
+            .get_incident(&incident_id)?
+            .ok_or_else(|| anyhow::anyhow!("Incident not found"))?;
+        incidents.hypotheses(&incident_id)
+    })
+    .await?;
     Ok(Json(json!({ "hypotheses": hypotheses })))
 }
 
@@ -1265,21 +1484,16 @@ async fn api_incident_clusters(
     State(state): State<AppState>,
     AxumPath(incident_id): AxumPath<String>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    let incidents = IncidentsStore::open(&state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                "Incident store not found".to_string(),
-            )
-        })?;
-    incidents
-        .get_incident(&incident_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Incident not found".to_string()))?;
-    let clusters = incidents
-        .clusters(&incident_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let paths = state.paths.clone();
+    let clusters = run_store_blocking(move || {
+        let incidents = IncidentsStore::open(&paths.incidents_db)?
+            .ok_or_else(|| anyhow::anyhow!("Incident store not found"))?;
+        incidents
+            .get_incident(&incident_id)?
+            .ok_or_else(|| anyhow::anyhow!("Incident not found"))?;
+        incidents.clusters(&incident_id)
+    })
+    .await?;
     Ok(Json(json!({ "clusters": clusters })))
 }
 
@@ -1289,73 +1503,85 @@ async fn api_incident_feedback(
     Json(payload): Json<JsonValue>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
     let cfg = state.config.read().await.clone();
-    let store = IncidentsStore::open(&state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| {
-            (
-                StatusCode::NOT_FOUND,
-                "Incident store not found".to_string(),
-            )
-        })?;
-    let Some(_incident) = store
-        .get_incident(&incident_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    else {
-        return Err((StatusCode::NOT_FOUND, "Incident not found".to_string()));
-    };
-    let feedback_type = payload
-        .get("feedback_type")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("skipped")
-        .trim()
-        .to_string();
-    if !matches!(
-        feedback_type.as_str(),
-        "confirmed" | "none_correct" | "skipped"
-    ) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "feedback_type must be one of confirmed, none_correct, skipped".to_string(),
-        ));
-    }
-    let correct_hypothesis_id = payload
-        .get("correct_hypothesis_id")
-        .and_then(JsonValue::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
-    let operator_notes = payload
-        .get("operator_notes")
-        .and_then(JsonValue::as_str)
-        .unwrap_or("")
-        .to_string();
-    let resolved_at = payload
-        .get("resolved_at")
-        .and_then(JsonValue::as_str)
-        .filter(|value| !value.trim().is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(now_iso);
-    let feedback_id = format!(
-        "fb-{}-{}",
-        incident_id,
-        OffsetDateTime::now_utc().unix_timestamp_nanos()
-    );
-    store
-        .add_feedback(&StoredFeedback {
-            feedback_id: feedback_id.clone(),
-            incident_id: incident_id.clone(),
-            correct_hypothesis_id,
-            feedback_type: feedback_type.clone(),
-            operator_notes,
-            resolved_at: resolved_at.clone(),
-            created_at: Some(now_iso()),
+    let paths = state.paths.clone();
+    let incident_for_task = incident_id.clone();
+    // The whole store+reasoning pipeline is blocking (rusqlite plus the
+    // deterministic reasoning refresh), so run it off the async workers while
+    // preserving the original status-code ordering.
+    let (feedback_id, feedback_type, resolved_at, refreshed, feedback) =
+        tokio::task::spawn_blocking(move || -> Result<_, (StatusCode, String)> {
+            let incident_id = incident_for_task;
+            let store = IncidentsStore::open(&paths.incidents_db)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+                .ok_or_else(|| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        "Incident store not found".to_string(),
+                    )
+                })?;
+            let Some(_incident) = store
+                .get_incident(&incident_id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            else {
+                return Err((StatusCode::NOT_FOUND, "Incident not found".to_string()));
+            };
+            let feedback_type = payload
+                .get("feedback_type")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("skipped")
+                .trim()
+                .to_string();
+            if !matches!(
+                feedback_type.as_str(),
+                "confirmed" | "none_correct" | "skipped"
+            ) {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "feedback_type must be one of confirmed, none_correct, skipped".to_string(),
+                ));
+            }
+            let correct_hypothesis_id = payload
+                .get("correct_hypothesis_id")
+                .and_then(JsonValue::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
+            let operator_notes = payload
+                .get("operator_notes")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string();
+            let resolved_at = payload
+                .get("resolved_at")
+                .and_then(JsonValue::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(now_iso);
+            let feedback_id = format!(
+                "fb-{}-{}",
+                incident_id,
+                OffsetDateTime::now_utc().unix_timestamp_nanos()
+            );
+            store
+                .add_feedback(&StoredFeedback {
+                    feedback_id: feedback_id.clone(),
+                    incident_id: incident_id.clone(),
+                    correct_hypothesis_id,
+                    feedback_type: feedback_type.clone(),
+                    operator_notes,
+                    resolved_at: resolved_at.clone(),
+                    created_at: Some(now_iso()),
+                })
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let refreshed = refresh_incident_reasoning(&cfg, paths.as_ref(), &incident_id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            let feedback = store
+                .list_feedback(&incident_id)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            Ok((feedback_id, feedback_type, resolved_at, refreshed, feedback))
         })
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let refreshed = refresh_incident_reasoning(&cfg, state.paths.as_ref(), &incident_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let feedback = store
-        .list_feedback(&incident_id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))??;
     Ok(Json(json!({
         "stored": true,
         "feedback_id": feedback_id,
@@ -1834,44 +2060,43 @@ async fn api_service_detail(
     AxumPath(service_id): AxumPath<String>,
 ) -> Result<Json<ServiceDetailResponse>, (StatusCode, String)> {
     let cfg = state.config.read().await.clone();
-    let overview = build_overview(&cfg, state.paths.as_ref())
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let overview_incidents: Vec<IncidentRow> =
-        overview.dashboard.incidents.clone().unwrap_or_default();
-    let services = overview.dashboard.services.unwrap_or_default();
-    let service = if let Some(service) = services.iter().find(|item| item.service_id == service_id)
-    {
-        service.clone()
-    } else {
-        service_row_for_id(&service_id, state.paths.as_ref(), &overview_incidents)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-            .ok_or_else(|| (StatusCode::NOT_FOUND, "Service not found".to_string()))?
-    };
-    let events = if let Some(store) = EventsStore::open(&state.paths.events_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    {
-        store
-            .events_for_service(&service_id, 200)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    } else {
-        vec![]
-    };
-    let incidents: Vec<IncidentRow> = overview_incidents
-        .into_iter()
-        .filter(|incident| {
-            incident.primary_service == service_id
-                || incident
-                    .affected_services
-                    .as_ref()
-                    .map(|items| items.iter().any(|item| item == &service_id))
-                    .unwrap_or(false)
+    let paths = state.paths.clone();
+    let response = run_store_blocking(move || -> Result<ServiceDetailResponse> {
+        let overview = build_overview(&cfg, paths.as_ref())?;
+        let overview_incidents: Vec<IncidentRow> =
+            overview.dashboard.incidents.clone().unwrap_or_default();
+        let services = overview.dashboard.services.unwrap_or_default();
+        let service =
+            if let Some(service) = services.iter().find(|item| item.service_id == service_id) {
+                service.clone()
+            } else {
+                service_row_for_id(&service_id, paths.as_ref(), &overview_incidents)?
+                    .ok_or_else(|| anyhow::anyhow!("Service not found"))?
+            };
+        let events = if let Some(store) = EventsStore::open(&paths.events_db)? {
+            store.events_for_service(&service_id, 200)?
+        } else {
+            vec![]
+        };
+        let incidents: Vec<IncidentRow> = overview_incidents
+            .into_iter()
+            .filter(|incident| {
+                incident.primary_service == service_id
+                    || incident
+                        .affected_services
+                        .as_ref()
+                        .map(|items| items.iter().any(|item| item == &service_id))
+                        .unwrap_or(false)
+            })
+            .collect();
+        Ok(ServiceDetailResponse {
+            service,
+            events,
+            incidents,
         })
-        .collect();
-    Ok(Json(ServiceDetailResponse {
-        service,
-        events,
-        incidents,
-    }))
+    })
+    .await?;
+    Ok(Json(response))
 }
 
 async fn api_service_events(
@@ -1884,12 +2109,13 @@ async fn api_service_events(
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(100)
         .clamp(1, 500);
-    let store = EventsStore::open(&state.paths.events_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "Event store not found".to_string()))?;
-    let events = store
-        .events_for_service(&service_id, limit)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let paths = state.paths.clone();
+    let events = run_store_blocking(move || {
+        let store = EventsStore::open(&paths.events_db)?
+            .ok_or_else(|| anyhow::anyhow!("Event store not found"))?;
+        store.events_for_service(&service_id, limit)
+    })
+    .await?;
     Ok(Json(json!({ "events": events })))
 }
 
@@ -1913,12 +2139,10 @@ async fn api_ai_status(State(state): State<AppState>) -> Json<AiStatusResponse> 
     status.reason = probe.reason.clone();
     status.error = probe.error.clone();
     status.allow_remote = Some(probe.allow_remote);
-    let _ = persist_ui_snapshot(
-        state.paths.as_ref(),
+    state.snapshot_worker.enqueue(
+        state.paths.clone(),
         SNAPSHOT_AI_STATUS,
-        &serde_json::to_value(&status).unwrap_or_else(|_| json!({})),
-        UI_SNAPSHOT_SOURCE_CORE,
-        None,
+        serde_json::to_value(&status).unwrap_or_else(|_| json!({})),
     );
     Json(status)
 }
@@ -2006,17 +2230,19 @@ async fn api_ai_generations(
     State(state): State<AppState>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<JsonValue>, (StatusCode, String)> {
-    let store = IncidentsStore::open(&state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "incidents database missing".into()))?;
     let limit = params
         .get("limit")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(50)
         .clamp(1, 200);
-    let generations = store
-        .list_ai_generations(params.get("scope").map(String::as_str), limit)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let scope = params.get("scope").cloned();
+    let paths = state.paths.clone();
+    let generations = run_store_blocking(move || {
+        let store = IncidentsStore::open(&paths.incidents_db)?
+            .ok_or_else(|| anyhow::anyhow!("incidents database missing"))?;
+        store.list_ai_generations(scope.as_deref(), limit)
+    })
+    .await?;
     let count = generations.len();
     Ok(Json(json!({
         "generations": generations,
@@ -2239,7 +2465,7 @@ async fn investigation_response_for_bundle(
     )
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")))?;
     response["ai_generation"] = ai_generation_metadata_json(&generation);
-    let _ = persist_ui_snapshot(
+    if let Err(error) = persist_ui_snapshot(
         request.paths,
         SNAPSHOT_AI_INVESTIGATION,
         &json!({
@@ -2249,7 +2475,9 @@ async fn investigation_response_for_bundle(
         }),
         UI_SNAPSHOT_SOURCE_CORE,
         None,
-    );
+    ) {
+        tracing::warn!(error = %error, focus = request.focus, "ai investigation snapshot persistence failed");
+    }
     Ok(Json(response))
 }
 
@@ -2267,13 +2495,16 @@ async fn api_ai_context_get(
                 "scope query parameter is required".into(),
             )
         })?;
-    let store = IncidentsStore::open(&state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "incidents database missing".into()))?;
-    let body = store
-        .get_operator_context(scope)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .unwrap_or_default();
+    let paths = state.paths.clone();
+    let scope_for_query = scope.to_string();
+    let body = run_store_blocking(move || {
+        let store = IncidentsStore::open(&paths.incidents_db)?
+            .ok_or_else(|| anyhow::anyhow!("incidents database missing"))?;
+        Ok(store
+            .get_operator_context(&scope_for_query)?
+            .unwrap_or_default())
+    })
+    .await?;
     Ok(Json(json!({ "scope": scope, "body": body })))
 }
 
@@ -2293,12 +2524,15 @@ async fn api_ai_context_put(
         .and_then(|b| b.as_str())
         .unwrap_or("")
         .to_string();
-    let store = IncidentsStore::open(&state.paths.incidents_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .ok_or_else(|| (StatusCode::NOT_FOUND, "incidents database missing".into()))?;
-    store
-        .set_operator_context(&scope, &body)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let paths = state.paths.clone();
+    let scope_for_store = scope.clone();
+    run_store_blocking(move || {
+        let store = IncidentsStore::open(&paths.incidents_db)?
+            .ok_or_else(|| anyhow::anyhow!("incidents database missing"))?;
+        store.set_operator_context(&scope_for_store, &body)?;
+        Ok(())
+    })
+    .await?;
     Ok(Json(json!({ "stored": true, "scope": scope })))
 }
 
@@ -2584,17 +2818,10 @@ async fn api_collectors(State(state): State<AppState>) -> Json<CollectorsRespons
             .collect(),
         queue_depth: state.collectors.queue_depth(),
     };
-    let paths_for_snapshot = state.paths.clone();
     let snapshot_json = serde_json::to_value(&response).unwrap_or_else(|_| json!({}));
-    std::thread::spawn(move || {
-        let _ = persist_ui_snapshot(
-            paths_for_snapshot.as_ref(),
-            SNAPSHOT_CONTROL,
-            &snapshot_json,
-            UI_SNAPSHOT_SOURCE_CORE,
-            None,
-        );
-    });
+    state
+        .snapshot_worker
+        .enqueue(state.paths.clone(), SNAPSHOT_CONTROL, snapshot_json);
     Json(response)
 }
 
@@ -2869,7 +3096,10 @@ async fn api_otlp_logs(
             .or_else(|| auth.strip_prefix("bearer "));
         let authorized = token
             .map(|token| {
-                middleware::constant_time_eq(token.trim().as_bytes(), ingest.shared_token.as_bytes())
+                middleware::constant_time_eq(
+                    token.trim().as_bytes(),
+                    ingest.shared_token.as_bytes(),
+                )
             })
             .unwrap_or(false);
         if !authorized {
@@ -3456,15 +3686,21 @@ async fn api_workspace_app_logs(
         service_mappings
     };
     let retention = storage_retention_hours(&cfg);
-    let events = if let Some(store) = EventsStore::open(&state.paths.events_db)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    {
-        workspace_app_events(&store, &app, &service_mappings, retention, limit)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-    } else {
-        Vec::new()
-    };
-    let raw_logs = workspace_app_raw_logs(&app, limit);
+    // Store reads and raw-log collection (file tails plus a `pm2 logs`
+    // subprocess with a polling timeout) are blocking; keep them off the
+    // async workers.
+    let paths = state.paths.clone();
+    let app_for_task = app.clone();
+    let (events, raw_logs) = run_store_blocking(move || {
+        let events = if let Some(store) = EventsStore::open(&paths.events_db)? {
+            workspace_app_events(&store, &app_for_task, &service_mappings, retention, limit)?
+        } else {
+            Vec::new()
+        };
+        let raw_logs = workspace_app_raw_logs(&app_for_task, limit);
+        Ok((events, raw_logs))
+    })
+    .await?;
     Ok(Json(json!({
         "app_name": app.name,
         "events": events,
@@ -3781,17 +4017,9 @@ async fn api_workspace_add_mapping(
 async fn api_topology(State(state): State<AppState>) -> Json<JsonValue> {
     let cfg = state.config.read().await.clone();
     let payload = json!({ "edges": topology_edges(&cfg) });
-    let paths_for_snapshot = state.paths.clone();
-    let snapshot_payload = payload.clone();
-    std::thread::spawn(move || {
-        let _ = persist_ui_snapshot(
-            paths_for_snapshot.as_ref(),
-            SNAPSHOT_GRAPH,
-            &snapshot_payload,
-            UI_SNAPSHOT_SOURCE_CORE,
-            None,
-        );
-    });
+    state
+        .snapshot_worker
+        .enqueue(state.paths.clone(), SNAPSHOT_GRAPH, payload.clone());
     Json(payload)
 }
 
@@ -4254,19 +4482,15 @@ fn unix_seconds() -> i64 {
 }
 
 fn now_iso() -> String {
-    OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+    inferra_contracts::time_fmt::now_iso()
 }
 
 fn format_offset_datetime(value: OffsetDateTime) -> String {
-    value
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+    inferra_contracts::time_fmt::format_iso(value)
 }
 
 fn parse_offset_datetime(value: &str) -> Option<OffsetDateTime> {
-    OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
+    inferra_contracts::time_fmt::parse_rfc3339(value)
 }
 
 fn query_bool(params: &HashMap<String, String>, key: &str) -> Option<bool> {
@@ -4376,7 +4600,7 @@ fn finalize_ai_generation_response_lossy(
     {
         response["ai_generation"] = ai_generation_metadata_json(&generation);
     }
-    let _ = persist_ui_snapshot(
+    if let Err(error) = persist_ui_snapshot(
         paths,
         SNAPSHOT_AI_INVESTIGATION,
         &json!({
@@ -4386,7 +4610,9 @@ fn finalize_ai_generation_response_lossy(
         }),
         UI_SNAPSHOT_SOURCE_CORE,
         None,
-    );
+    ) {
+        tracing::warn!(error = %error, focus, "ai investigation snapshot persistence failed");
+    }
     response
 }
 
@@ -4839,7 +5065,21 @@ async fn investigation_bundle_enriched(
     mode: &str,
     monitor_seconds: u64,
 ) -> Result<JsonValue> {
-    let mut bundle = build_investigation_bundle(paths, config, focus, question, mode)?;
+    // Bundle construction is blocking work (overview build, workspace scan,
+    // store reads, and `pm2 logs` subprocess sampling for workspace-app
+    // scopes), so it runs in spawn_blocking.
+    let mut bundle = {
+        let paths = paths.clone();
+        let config = config.clone();
+        let focus = focus.to_string();
+        let question = question.to_string();
+        let mode = mode.to_string();
+        tokio::task::spawn_blocking(move || {
+            build_investigation_bundle(&paths, &config, &focus, &question, &mode)
+        })
+        .await
+        .context("investigation bundle task failed")??
+    };
     let interval_ms = ai_table_u64(
         config.get("ai").and_then(|a| a.as_table()),
         "investigation_monitor_interval_ms",
@@ -4858,20 +5098,31 @@ async fn investigation_bundle_enriched(
     if let Some(obj) = host.as_object_mut() {
         obj.insert("gpu".into(), gpu);
     }
-    if let Some(obj) = bundle.as_object_mut() {
-        obj.insert("runtime_monitor".into(), monitor_json);
-        obj.insert("host_resources".into(), host);
-        if let Ok(Some(ev)) = EventsStore::open(&paths.events_db) {
-            if let Ok(digest) = build_fleet_evidence_digest(&ev, 160) {
-                obj.insert("evidence_digest".into(), digest);
+    // Store-backed enrichment (evidence digest, operator memory, similar
+    // incidents) is also blocking SQLite/file work.
+    let bundle = {
+        let paths = paths.clone();
+        let focus = focus.to_string();
+        tokio::task::spawn_blocking(move || {
+            if let Some(obj) = bundle.as_object_mut() {
+                obj.insert("runtime_monitor".into(), monitor_json);
+                obj.insert("host_resources".into(), host);
+                if let Ok(Some(ev)) = EventsStore::open(&paths.events_db) {
+                    if let Ok(digest) = build_fleet_evidence_digest(&ev, 160) {
+                        obj.insert("evidence_digest".into(), digest);
+                    }
+                }
+                let mem = load_operator_memory(&paths, &focus);
+                if !mem.as_object().map(|o| o.is_empty()).unwrap_or(true) {
+                    obj.insert("operator_memory".into(), mem);
+                }
             }
-        }
-        let mem = load_operator_memory(paths, focus);
-        if !mem.as_object().map(|o| o.is_empty()).unwrap_or(true) {
-            obj.insert("operator_memory".into(), mem);
-        }
-    }
-    let _ = attach_similar_incidents(paths, &mut bundle);
+            let _ = attach_similar_incidents(&paths, &mut bundle);
+            bundle
+        })
+        .await
+        .context("investigation bundle enrichment task failed")?
+    };
     Ok(bundle)
 }
 
@@ -5429,9 +5680,7 @@ fn mask_url_credentials(token: &str) -> Option<String> {
     let scheme_end = token.find("://")?;
     let after = scheme_end + 3;
     let rest = &token[after..];
-    let authority_end = rest
-        .find(|c| c == '/' || c == '?' || c == '#')
-        .unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let at = authority.find('@')?;
     let userinfo = &authority[..at];
@@ -5466,9 +5715,7 @@ fn replace_all_matches(text: &str, finder: fn(&str) -> Option<(usize, usize)>) -
 }
 
 fn value_looks_secret(value: &str) -> bool {
-    looks_like_aws_access_key(value)
-        || looks_like_jwt(value)
-        || looks_like_aws_secret_key(value)
+    looks_like_aws_access_key(value) || looks_like_jwt(value) || looks_like_aws_secret_key(value)
 }
 
 fn looks_like_aws_access_key(text: &str) -> bool {
@@ -6467,12 +6714,14 @@ fn ensure_toml_array_path<'a>(
     root: &'a mut TomlValue,
     path: &[&str],
 ) -> Result<&'a mut Vec<TomlValue>, (StatusCode, String)> {
-    if path.is_empty() {
+    // An empty path cannot address a config slot; reject it up front instead
+    // of unwrapping `path.last()` further down.
+    let Some(last) = path.last().copied() else {
         return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::UNPROCESSABLE_ENTITY,
             "config path must not be empty".into(),
         ));
-    }
+    };
     let mut current = root;
     for segment in path.iter().take(path.len().saturating_sub(1)) {
         let table = match current {
@@ -6494,7 +6743,6 @@ fn ensure_toml_array_path<'a>(
             .entry((*segment).to_string())
             .or_insert_with(|| TomlValue::Table(toml::map::Map::new()));
     }
-    let last = path.last().copied().unwrap();
     let table = match current {
         TomlValue::Table(table) => table,
         _ => {
@@ -6669,6 +6917,8 @@ enabled = false
             ui_dist,
             rate_limits: Arc::new(middleware::RateLimitState::new(30.0, 15.0)),
             last_prune: Arc::new(RwLock::new(None)),
+            snapshot_worker: SnapshotWorker::spawn(),
+            ai_probe: Arc::new(AiProbeCache::default()),
         }
     }
 
@@ -7136,8 +7386,14 @@ redact_raw_logs = true
 
     #[test]
     fn redact_masks_sensitive_key_names() {
-        assert_eq!(redact_sensitive_text("password=hunter2"), "password=[REDACTED]");
-        assert_eq!(redact_sensitive_text("api_key=abc123"), "api_key=[REDACTED]");
+        assert_eq!(
+            redact_sensitive_text("password=hunter2"),
+            "password=[REDACTED]"
+        );
+        assert_eq!(
+            redact_sensitive_text("api_key=abc123"),
+            "api_key=[REDACTED]"
+        );
         assert_eq!(redact_sensitive_text("token:secret"), "token:[REDACTED]");
         assert_eq!(
             redact_sensitive_text("session=deadbeef"),
@@ -7183,7 +7439,10 @@ redact_raw_logs = true
     fn redact_handles_multiple_patterns_in_one_line() {
         let text = "AKIAIOSFODNN7EXAMPLE at db://u:p@h with token=abc";
         let redacted = redact_sensitive_text(text);
-        assert_eq!(redacted, "[REDACTED] at db://[REDACTED]@h with token=[REDACTED]");
+        assert_eq!(
+            redacted,
+            "[REDACTED] at db://[REDACTED]@h with token=[REDACTED]"
+        );
     }
 
     #[test]
@@ -7226,8 +7485,8 @@ redact_raw_logs = true
     #[test]
     fn safe_truncate_respects_char_boundaries() {
         let text = "aé—b"; // 'é' is 2 bytes, '—' is 3 bytes
-        // Requesting a cut inside a multibyte char must not panic and must back
-        // off to a valid boundary.
+                           // Requesting a cut inside a multibyte char must not panic and must back
+                           // off to a valid boundary.
         let truncated = safe_truncate(text, 2);
         assert!(text.starts_with(truncated));
         assert!(text.is_char_boundary(truncated.len()));
@@ -7350,14 +7609,22 @@ redact_raw_logs = true
     }
 
     #[test]
-    fn reuseaddr_socket_enables_so_reuseaddr() {
-        // SO_REUSEADDR must be enabled so a fresh server can reclaim its port
-        // after an unclean shutdown leaves an orphaned LISTEN socket (dead PID).
+    fn listener_socket_uses_platform_address_reuse() {
+        // Unix: SO_REUSEADDR must be set so a fresh server can reclaim its
+        // port after an unclean shutdown. Windows: SO_REUSEADDR must NOT be
+        // set (it would let another process hijack the port);
+        // SO_EXCLUSIVEADDRUSE is used instead.
         let addr: std::net::SocketAddr = "127.0.0.1:0".parse().expect("parse loopback addr");
-        let socket = reuseaddr_socket(addr).expect("create reuseaddr socket");
+        let socket = reuseaddr_socket(addr).expect("create listener socket");
+        #[cfg(unix)]
         assert!(
             socket.reuse_address().expect("query SO_REUSEADDR"),
-            "SO_REUSEADDR must be set before bind"
+            "SO_REUSEADDR must be set before bind on unix"
+        );
+        #[cfg(windows)]
+        assert!(
+            !socket.reuse_address().expect("query SO_REUSEADDR"),
+            "SO_REUSEADDR must not be set on Windows (SO_EXCLUSIVEADDRUSE is used instead)"
         );
         let bound = socket
             .local_addr()
@@ -7373,37 +7640,34 @@ redact_raw_logs = true
 
     #[cfg(windows)]
     #[test]
-    fn reuseaddr_allows_rebind_to_port_held_by_reuseaddr_listener() {
-        // On Windows, SO_REUSEADDR lets a second listener bind to a port
-        // already held by another SO_REUSEADDR listener. This is the
-        // restart-after-crash guarantee: a fresh server (reuseaddr) reclaims
-        // its configured port even while an orphaned reuseaddr LISTEN socket
-        // from a force-killed previous instance lingers in the kernel (the
-        // documented dev/test port-orphaning failure mode).
-        let first = reuseaddr_socket("127.0.0.1:0".parse().expect("parse loopback addr"))
-            .expect("first reuseaddr listener");
-        let port = first
+    fn exclusiveaddruse_blocks_windows_port_hijack() {
+        // On Windows, a listener bound without SO_EXCLUSIVEADDRUSE can have
+        // its port stolen by any process that binds the same address with
+        // SO_REUSEADDR. The server socket must therefore reject both a
+        // reuseaddr hijacker and a second server instance while it is alive.
+        let listener = reuseaddr_socket("127.0.0.1:0".parse().expect("parse loopback addr"))
+            .expect("server listener");
+        let port = listener
             .local_addr()
-            .expect("first local addr")
+            .expect("listener local addr")
             .as_socket()
             .expect("decoded addr")
             .port();
         let same_port: std::net::SocketAddr = format!("127.0.0.1:{port}")
             .parse()
             .expect("parse same-port addr");
-        // Second reuseaddr bind to the SAME port must succeed (no WSAEACCES /
-        // WSAEADDRINUSE) because both listeners have SO_REUSEADDR set.
-        let second = reuseaddr_socket(same_port)
-            .expect("rebind same port with reuseaddr while held by reuseaddr listener");
-        assert_eq!(
-            second
-                .local_addr()
-                .expect("second local addr")
-                .as_socket()
-                .expect("decoded addr")
-                .port(),
-            port,
-            "second listener must bind to the same port"
+        let hijacker = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("create hijack socket");
+        hijacker
+            .set_reuse_address(true)
+            .expect("set SO_REUSEADDR on hijack socket");
+        assert!(
+            hijacker.bind(&socket2::SockAddr::from(same_port)).is_err(),
+            "SO_EXCLUSIVEADDRUSE must block a reuseaddr bind to the held port"
+        );
+        assert!(
+            reuseaddr_socket(same_port).is_err(),
+            "a second exclusive listener must not bind the held port"
         );
     }
 
@@ -7459,6 +7723,214 @@ redact_raw_logs = true
                 .and_then(|value| value.as_str()),
             Some("developer")
         );
+    }
+
+    #[tokio::test]
+    async fn security_middleware_rejects_non_loopback_host_and_origin() {
+        let state = test_state("host-origin-guard", false);
+        let app = middleware::apply_http_middleware(state.clone(), app_router(state));
+        let request_with = |host: Option<&str>, origin: Option<&str>| {
+            let mut builder = Request::builder().uri("/api/health");
+            if let Some(host) = host {
+                builder = builder.header(header::HOST, host);
+            }
+            if let Some(origin) = origin {
+                builder = builder.header(header::ORIGIN, origin);
+            }
+            builder.body(Body::empty()).expect("build request")
+        };
+
+        // Loopback Hosts (and absent Host, for non-browser clients) pass.
+        for host in [
+            Some("127.0.0.1:7433"),
+            Some("localhost"),
+            Some("[::1]:7433"),
+            None,
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request_with(host, None))
+                .await
+                .expect("health response");
+            assert_eq!(response.status(), StatusCode::OK, "host {host:?} must pass");
+        }
+        // DNS-rebinding style Hosts are rejected with a clear 403.
+        for host in [
+            "attacker.example.com",
+            "attacker.example.com:7433",
+            "192.168.1.10:7433",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request_with(Some(host), None))
+                .await
+                .expect("health response");
+            assert_eq!(
+                response.status(),
+                StatusCode::FORBIDDEN,
+                "host {host:?} must be rejected"
+            );
+        }
+        // Cross-origin browser requests are rejected; loopback origins pass.
+        let response = app
+            .clone()
+            .oneshot(request_with(
+                Some("127.0.0.1:7433"),
+                Some("http://attacker.example.com"),
+            ))
+            .await
+            .expect("health response");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let response = app
+            .clone()
+            .oneshot(request_with(
+                Some("127.0.0.1:7433"),
+                Some("http://localhost:5173"),
+            ))
+            .await
+            .expect("health response");
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn security_locked_server_keys_detected_in_config_put_body() {
+        let current: TomlValue = r#"
+[server]
+require_loopback = true
+port = 7433
+"#
+        .parse()
+        .expect("parse current config");
+        // Changing a locked key is flagged, wrapped or unwrapped.
+        let body = json!({ "config": { "server": { "require_loopback": false } } });
+        assert_eq!(
+            security_locked_key_changes(&current, &body),
+            vec!["require_loopback"]
+        );
+        let body = json!({ "server": { "port": 9000, "auth_token_env": "TOKEN" } });
+        assert_eq!(
+            security_locked_key_changes(&current, &body),
+            vec!["auth_token_env", "port"]
+        );
+        // Echoing the current value back (settings round-trip) is a no-op.
+        let body = json!({ "config": { "server": { "port": 7433 } } });
+        assert!(security_locked_key_changes(&current, &body).is_empty());
+        // Non-security server keys and other sections are untouched.
+        let body = json!({ "config": {
+            "server": { "expose_prometheus_metrics": true },
+            "experience": { "mode": "developer" },
+        }});
+        assert!(security_locked_key_changes(&current, &body).is_empty());
+    }
+
+    #[tokio::test]
+    async fn config_put_rejects_security_relevant_server_changes() {
+        let state = test_state("config-put-locked-keys", false);
+        let app = app_router(state);
+        let payload = json!({ "config": { "server": { "require_loopback": false } } });
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/config")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .expect("build put request"),
+            )
+            .await
+            .expect("put response");
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read put body");
+        let text = String::from_utf8_lossy(&body);
+        assert!(
+            text.contains("require_loopback"),
+            "422 body must name the locked key: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ai_probe_cache_serves_fresh_and_stale_entries_without_probing() {
+        let state = test_state("ai-probe-cache", false);
+        let cfg = state.config.read().await.clone();
+        let key = ai_probe_config_key(&cfg);
+        // Marker probe: a live probe against this config (ai disabled) would
+        // come back with enabled=false, so enabled=true proves cache use.
+        let marker = AiProviderProbe {
+            enabled: true,
+            provider: "ollama".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "marker".into(),
+            allow_remote: false,
+            available: true,
+            installed: true,
+            resolved_model: Some("marker".into()),
+            reason: None,
+            error: None,
+        };
+        *state.ai_probe.status.write().await = Some(CachedAiProbe {
+            probe: marker.clone(),
+            fetched_at: Instant::now(),
+            config_key: key.clone(),
+        });
+        let probe = cached_status_probe(&state, &cfg).await;
+        assert!(
+            probe.enabled && probe.available,
+            "fresh entry must be served"
+        );
+
+        // An expired entry is served stale (no inline probe stall); the
+        // refresh happens in the background.
+        let expired = Instant::now()
+            .checked_sub(AI_PROBE_CACHE_TTL * 2)
+            .unwrap_or_else(Instant::now);
+        *state.ai_probe.status.write().await = Some(CachedAiProbe {
+            probe: marker,
+            fetched_at: expired,
+            config_key: key,
+        });
+        let probe = cached_status_probe(&state, &cfg).await;
+        assert!(probe.enabled, "stale entry must be served while refreshing");
+    }
+
+    #[tokio::test]
+    async fn ai_probe_cache_invalidated_by_config_change() {
+        let state = test_state("ai-probe-cache-config", false);
+        let cfg = state.config.read().await.clone();
+        let marker = AiProviderProbe {
+            enabled: true,
+            provider: "ollama".into(),
+            base_url: "http://127.0.0.1:11434".into(),
+            model: "marker".into(),
+            allow_remote: false,
+            available: true,
+            installed: true,
+            resolved_model: Some("marker".into()),
+            reason: None,
+            error: None,
+        };
+        *state.ai_probe.status.write().await = Some(CachedAiProbe {
+            probe: marker,
+            fetched_at: Instant::now(),
+            config_key: ai_probe_config_key(&cfg),
+        });
+        // A different [ai] section must bypass the cached entry and re-probe
+        // (ai stays disabled, so the fresh probe reports enabled=false).
+        let changed = apply_config_put(cfg, &json!({ "ai": { "base_url": "http://127.0.0.1:1" } }))
+            .expect("apply ai config change");
+        let probe = cached_status_probe(&state, &changed).await;
+        assert!(
+            !probe.enabled,
+            "config change must invalidate the cached probe"
+        );
+    }
+
+    #[test]
+    fn ensure_toml_array_path_rejects_empty_path() {
+        let mut root: TomlValue = "".parse().expect("parse empty config");
+        let error = ensure_toml_array_path(&mut root, &[]).expect_err("empty path must fail");
+        assert_eq!(error.0, StatusCode::UNPROCESSABLE_ENTITY);
     }
 
     async fn set_storage_config(state: &AppState, key: &str, value: i64) {

@@ -131,6 +131,78 @@ fn peer_addr(request: &Request<Body>) -> Option<SocketAddr> {
         .map(|info| info.0)
 }
 
+/// Split a Host header value into `(host, optional port)`. Handles bracketed
+/// IPv6 (`[::1]:7433`), plain `host:port`, and bare IPv6 literals (which
+/// contain multiple colons and carry no port).
+fn split_host_port(value: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(rest) = value.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']')?;
+        return match tail {
+            "" => Some((host, None)),
+            _ => tail.strip_prefix(':').map(|port| (host, Some(port))),
+        };
+    }
+    match value.matches(':').count() {
+        0 => Some((value, None)),
+        1 => value.split_once(':').map(|(host, port)| (host, Some(port))),
+        // Multiple colons without brackets: a bare IPv6 literal, no port.
+        _ => Some((value, None)),
+    }
+}
+
+/// True when a Host header (or HTTP/2 `:authority`) names a loopback endpoint:
+/// `localhost` or a loopback IP (`127.0.0.0/8`, `::1`), with or without a
+/// port. DNS-rebinding defense: a hostile domain that resolves to 127.0.0.1
+/// still arrives with the attacker's hostname in Host, so anything that is
+/// not literally loopback must be rejected while `require_loopback` is on.
+fn host_is_loopback(value: &str) -> bool {
+    let value = value.trim();
+    if value.is_empty() {
+        return false;
+    }
+    let Some((host, port)) = split_host_port(value) else {
+        return false;
+    };
+    if let Some(port) = port {
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().map(is_loopback_ip).unwrap_or(false)
+}
+
+/// True when an Origin header value is an http(s) loopback origin. Absent
+/// Origin headers are handled by the caller (allowed, for non-browser
+/// clients); any Origin that is present must point back at loopback.
+fn origin_is_loopback(value: &str) -> bool {
+    let Some((scheme, rest)) = value.trim().split_once("://") else {
+        // Covers opaque origins such as "null" (sandboxed iframes, file://).
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    host_is_loopback(authority)
+}
+
+/// The advertised Host for a request: the Host header when present, falling
+/// back to the URI authority (HTTP/2 carries `:authority` instead of Host).
+/// `None` when the client sent neither (non-browser HTTP/1.0-style clients).
+fn request_host(request: &Request<Body>) -> Option<Result<&str, ()>> {
+    if let Some(value) = request.headers().get(axum::http::header::HOST) {
+        // A Host header that is not valid visible ASCII is never loopback.
+        return Some(value.to_str().map_err(|_| ()));
+    }
+    request
+        .uri()
+        .authority()
+        .map(|authority| Ok(authority.as_str()))
+}
+
 pub async fn local_security_middleware(
     State(state): State<AppState>,
     request: Request<Body>,
@@ -148,12 +220,44 @@ pub async fn local_security_middleware(
         let cfg = state.config.read().await;
         (server_require_loopback(&cfg), server_auth_token_env(&cfg))
     };
-    if require_loopback && !is_loopback_client(peer_addr(&request)) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"detail": "local clients only"})),
-        )
-            .into_response();
+    if require_loopback {
+        if !is_loopback_client(peer_addr(&request)) {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({"detail": "local clients only"})),
+            )
+                .into_response();
+        }
+        // DNS-rebinding defense: a rebound browser request arrives over a
+        // loopback TCP peer but still carries the attacker's hostname in
+        // Host, so the advertised Host must itself be loopback. Requests
+        // without any Host stay allowed for non-browser clients.
+        if let Some(host) = request_host(&request) {
+            if !host.is_ok_and(host_is_loopback) {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "detail": "host is not loopback; local clients only (use 127.0.0.1, [::1], or localhost)"
+                    })),
+                )
+                    .into_response();
+            }
+        }
+        // Browsers attach Origin to cross-origin requests; anything that is
+        // present and not a loopback origin is a cross-site request against
+        // the local API. Absent Origin (curl, CLI) stays allowed.
+        if let Some(origin) = request.headers().get(axum::http::header::ORIGIN) {
+            let allowed = origin.to_str().is_ok_and(origin_is_loopback);
+            if !allowed {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({
+                        "detail": "cross-origin requests are not allowed; only loopback origins may call this API"
+                    })),
+                )
+                    .into_response();
+            }
+        }
     }
 
     if !auth_env.is_empty() {
@@ -313,10 +417,38 @@ fn rate_limit_bucket(path: &str) -> Option<&'static str> {
     None
 }
 
-fn rate_limit_key(peer: Option<SocketAddr>) -> String {
-    match peer {
-        Some(addr) if is_loopback_ip(addr.ip()) => "loopback".to_string(),
-        Some(addr) => addr.ip().to_string(),
+/// Header the console sends to identify its session for rate-limit
+/// bucketing. Optional; validated so arbitrary bytes never become map keys.
+const CLIENT_SESSION_HEADER: &str = "x-inferra-session";
+
+fn client_session_id(request: &Request<Body>) -> Option<String> {
+    let value = request
+        .headers()
+        .get(CLIENT_SESSION_HEADER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let valid = !value.is_empty()
+        && value.len() <= 64
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    valid.then(|| value.to_string())
+}
+
+/// Rate-limit key: remote peers are keyed by IP. Loopback (and unknown)
+/// peers are keyed by the UI-provided `X-Inferra-Session` header when
+/// present, so one busy console session cannot starve the others, falling
+/// back to a shared "loopback" bucket. The header only subdivides the
+/// loopback bucket — a remote peer cannot use it to escape its per-IP key.
+fn rate_limit_key(request: &Request<Body>) -> String {
+    if let Some(addr) = peer_addr(request) {
+        if !is_loopback_ip(addr.ip()) {
+            return addr.ip().to_string();
+        }
+    }
+    match client_session_id(request) {
+        Some(session) => format!("session:{session}"),
         None => "loopback".to_string(),
     }
 }
@@ -340,7 +472,7 @@ pub async fn rate_limit_middleware(
     };
 
     state.rate_limits.sync_limits(chat_rate, explain_rate);
-    let key = rate_limit_key(peer_addr(&request));
+    let key = rate_limit_key(&request);
     let allowed = state.rate_limits.consume(bucket, &key);
     if !allowed {
         let detail = if bucket == "chat" {
@@ -406,6 +538,130 @@ mod tests {
     fn loopback_detection() {
         assert!(is_loopback_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)));
         assert!(!is_loopback_ip(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))));
+    }
+
+    #[test]
+    fn host_header_loopback_values_allowed() {
+        for host in [
+            "127.0.0.1",
+            "127.0.0.1:7433",
+            "127.0.0.2:9000",
+            "localhost",
+            "LOCALHOST",
+            "localhost:7433",
+            "[::1]",
+            "[::1]:7433",
+            "::1",
+        ] {
+            assert!(
+                host_is_loopback(host),
+                "{host:?} must be treated as loopback"
+            );
+        }
+    }
+
+    #[test]
+    fn host_header_non_loopback_values_rejected() {
+        for host in [
+            "",
+            "attacker.example.com",
+            "attacker.example.com:7433",
+            "192.168.1.10:7433",
+            "10.0.0.1",
+            "localhost.attacker.example.com",
+            "127.0.0.1.attacker.example.com",
+            "[::1",
+            "localhost:notaport",
+            "localhost:",
+            "8.8.8.8:7433",
+        ] {
+            assert!(
+                !host_is_loopback(host),
+                "{host:?} must be rejected as non-loopback"
+            );
+        }
+    }
+
+    #[test]
+    fn origin_loopback_values_allowed() {
+        for origin in [
+            "http://127.0.0.1:7433",
+            "http://localhost:5173",
+            "https://localhost",
+            "http://[::1]:7433",
+        ] {
+            assert!(
+                origin_is_loopback(origin),
+                "{origin:?} must be treated as a loopback origin"
+            );
+        }
+    }
+
+    #[test]
+    fn origin_non_loopback_values_rejected() {
+        for origin in [
+            "null",
+            "",
+            "http://attacker.example.com",
+            "https://attacker.example.com:7433",
+            "http://127.0.0.1.attacker.example.com",
+            "ftp://127.0.0.1",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                !origin_is_loopback(origin),
+                "{origin:?} must be rejected as a non-loopback origin"
+            );
+        }
+    }
+
+    fn request_with(peer: Option<SocketAddr>, session: Option<&str>) -> Request<Body> {
+        let mut builder = Request::builder().uri("/api/ai/ask");
+        if let Some(session) = session {
+            builder = builder.header(CLIENT_SESSION_HEADER, session);
+        }
+        let mut request = builder.body(Body::empty()).expect("build request");
+        if let Some(peer) = peer {
+            request.extensions_mut().insert(ConnectInfo(peer));
+        }
+        request
+    }
+
+    #[test]
+    fn rate_limit_key_uses_session_header_for_loopback_peers() {
+        let loopback: SocketAddr = "127.0.0.1:50000".parse().expect("loopback addr");
+        assert_eq!(
+            rate_limit_key(&request_with(Some(loopback), None)),
+            "loopback"
+        );
+        assert_eq!(
+            rate_limit_key(&request_with(Some(loopback), Some("tab-42"))),
+            "session:tab-42"
+        );
+        assert_eq!(rate_limit_key(&request_with(None, None)), "loopback");
+    }
+
+    #[test]
+    fn rate_limit_key_ignores_session_header_for_remote_peers() {
+        // A remote peer must stay pinned to its per-IP bucket; the header
+        // must not let it mint fresh buckets to bypass the limiter.
+        let remote: SocketAddr = "192.168.1.10:50000".parse().expect("remote addr");
+        assert_eq!(
+            rate_limit_key(&request_with(Some(remote), Some("tab-42"))),
+            "192.168.1.10"
+        );
+    }
+
+    #[test]
+    fn rate_limit_key_rejects_malformed_session_values() {
+        let loopback: SocketAddr = "127.0.0.1:50000".parse().expect("loopback addr");
+        for bad in ["", "   ", "has space", "semi;colon", &"x".repeat(65)] {
+            assert_eq!(
+                rate_limit_key(&request_with(Some(loopback), Some(bad))),
+                "loopback",
+                "malformed session {bad:?} must fall back to the shared bucket"
+            );
+        }
     }
 
     #[test]

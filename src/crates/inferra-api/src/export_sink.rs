@@ -868,6 +868,8 @@ bearer_token = ""
             ui_dist,
             rate_limits: Arc::new(crate::middleware::RateLimitState::new(30.0, 15.0)),
             last_prune: Arc::new(RwLock::new(None)),
+            snapshot_worker: crate::SnapshotWorker::spawn(),
+            ai_probe: Arc::new(crate::AiProbeCache::default()),
         };
         (state, root)
     }
