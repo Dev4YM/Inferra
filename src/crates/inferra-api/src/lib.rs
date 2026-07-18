@@ -657,6 +657,13 @@ where
     };
     let retention_handle = tokio::spawn(retention_task(state.clone(), shutdown_rx));
     tokio::spawn(scanner_service_loop(state.clone()));
+    // Warm the overview runtime-environment cache in the background so the first
+    // dashboard load after startup is fast instead of paying the container/OS/
+    // workspace probe cost inline.
+    inferra_core::prewarm_overview_environment(
+        state.config.read().await.clone(),
+        state.paths.as_ref().clone(),
+    );
     let export_handle = {
         let cfg = state.config.read().await;
         if observability_export_enabled(&cfg) && observability_export_url(&cfg).is_some() {

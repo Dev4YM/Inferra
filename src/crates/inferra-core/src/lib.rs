@@ -340,6 +340,154 @@ struct GraphEvent {
     tags: Vec<String>,
 }
 
+/// Expensive, slowly-changing environment probes used by the frequently-polled
+/// overview endpoint: container-runtime discovery (a `docker`/`podman`
+/// subprocess that blocks for seconds when a daemon is installed but down), the
+/// OS process/CPU snapshot (`System::new_all`, seconds on large hosts), and the
+/// workspace project scan (a filesystem walk). Recomputing all of this on every
+/// `GET /api/overview` made that endpoint take ~8s while every other endpoint
+/// answered in <5ms. It is cached process-globally with a short TTL and served
+/// stale-while-revalidate, so the request path never blocks on these probes.
+#[derive(Clone)]
+struct OverviewRuntimeEnv {
+    containers: Option<Vec<RuntimeContainer>>,
+    processes: Vec<RuntimeProcess>,
+    hostname: Option<String>,
+    workspace: WorkspaceMapResponse,
+}
+
+const OVERVIEW_ENV_TTL: std::time::Duration = std::time::Duration::from_secs(10);
+
+#[allow(clippy::type_complexity)]
+fn overview_env_cache(
+) -> &'static std::sync::Mutex<Option<(std::time::Instant, std::sync::Arc<OverviewRuntimeEnv>)>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, std::sync::Arc<OverviewRuntimeEnv>)>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+static OVERVIEW_ENV_REFRESHING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn compute_overview_runtime_env(config: &TomlValue, paths: &Paths) -> Result<OverviewRuntimeEnv> {
+    let started = std::time::Instant::now();
+    let containers = discover_runtime_containers();
+    let after_containers = started.elapsed();
+
+    let mut sys = System::new_all();
+    sys.refresh_all();
+    let logical_processors = system_logical_processors(&sys);
+    let hostname = System::host_name();
+    let mut processes: Vec<RuntimeProcess> = sys
+        .processes()
+        .values()
+        .map(|p| {
+            let mem = p.memory() as f64 / (1024.0 * 1024.0);
+            let raw_cpu = f64::from(p.cpu_usage());
+            RuntimeProcess {
+                pid: p.pid().as_u32(),
+                name: p.name().to_string_lossy().into_owned(),
+                cpu_percent: normalize_process_cpu_to_host_percent(raw_cpu, logical_processors),
+                cpu_raw_percent: Some(round_f64(raw_cpu, 2)),
+                cpu_percent_scope: Some("host_total".into()),
+                cpu_logical_processors: Some(logical_processors),
+                memory_mb: mem,
+            }
+        })
+        .collect();
+    processes.sort_by(|left, right| {
+        right
+            .cpu_percent
+            .partial_cmp(&left.cpu_percent)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                right
+                    .memory_mb
+                    .partial_cmp(&left.memory_mb)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+    });
+    processes.truncate(60);
+    let after_system = started.elapsed();
+
+    let workspace = build_workspace_map(config, paths)?;
+    let total = started.elapsed();
+    tracing::debug!(
+        containers_ms = after_containers.as_millis() as u64,
+        system_ms = after_system.saturating_sub(after_containers).as_millis() as u64,
+        workspace_ms = total.saturating_sub(after_system).as_millis() as u64,
+        total_ms = total.as_millis() as u64,
+        "overview runtime environment probed"
+    );
+
+    Ok(OverviewRuntimeEnv {
+        containers,
+        processes,
+        hostname,
+        workspace,
+    })
+}
+
+/// Return the cached overview runtime environment, computing it inline only on
+/// the first call (cold cache). When the cached snapshot is older than the TTL
+/// it is returned immediately and refreshed on a background thread, so a slow
+/// `docker`/`System`/workspace probe never blocks a request.
+fn cached_overview_runtime_env(
+    config: &TomlValue,
+    paths: &Paths,
+) -> Result<std::sync::Arc<OverviewRuntimeEnv>> {
+    use std::sync::atomic::Ordering;
+    let now = std::time::Instant::now();
+    {
+        let guard = overview_env_cache()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((fetched, snapshot)) = guard.as_ref() {
+            let snapshot = snapshot.clone();
+            let stale = now.duration_since(*fetched) >= OVERVIEW_ENV_TTL;
+            drop(guard);
+            if stale && !OVERVIEW_ENV_REFRESHING.swap(true, Ordering::AcqRel) {
+                let config = config.clone();
+                let paths = paths.clone();
+                std::thread::spawn(move || {
+                    match compute_overview_runtime_env(&config, &paths) {
+                        Ok(refreshed) => {
+                            *overview_env_cache()
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                Some((std::time::Instant::now(), std::sync::Arc::new(refreshed)));
+                        }
+                        Err(error) => tracing::warn!(
+                            error = %error,
+                            "overview runtime environment refresh failed; serving stale snapshot"
+                        ),
+                    }
+                    OVERVIEW_ENV_REFRESHING.store(false, Ordering::Release);
+                });
+            }
+            return Ok(snapshot);
+        }
+    }
+    // Cold cache: compute once inline to seed it (first overview request only).
+    let snapshot = std::sync::Arc::new(compute_overview_runtime_env(config, paths)?);
+    *overview_env_cache()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((now, snapshot.clone()));
+    Ok(snapshot)
+}
+
+/// Warm the overview runtime-environment cache on a background thread so the
+/// first `GET /api/overview` after startup is served from cache instead of
+/// paying the one-time container/System/workspace probe cost inline.
+pub fn prewarm_overview_environment(config: TomlValue, paths: Paths) {
+    std::thread::spawn(move || {
+        if let Err(error) = cached_overview_runtime_env(&config, &paths) {
+            tracing::warn!(error = %error, "overview environment prewarm failed");
+        }
+    });
+}
+
 /// Build `/api/overview` from local SQLite + lightweight host snapshot.
 pub fn build_overview(config: &TomlValue, paths: &Paths) -> Result<OverviewResponse> {
     build_overview_with_runtime_signals(config, paths, None)
@@ -400,7 +548,11 @@ pub fn build_overview_with_runtime_signals(
     let noise = noise_payload(config, &event_rate, &governance);
 
     let services = enrich_service_rows(&service_stats, &incidents, events_db.as_ref())?;
-    let containers = discover_runtime_containers();
+    // Container discovery, the OS process snapshot, and the workspace scan are
+    // served from a short-TTL background-refreshed cache so the overview hot
+    // path never blocks on them (see `cached_overview_runtime_env`).
+    let runtime_env = cached_overview_runtime_env(config, paths)?;
+    let containers = runtime_env.containers.clone();
     let containers_running = containers.as_ref().map(|items| items.len()).unwrap_or(0);
     let runtime_signals = runtime_signals.cloned().unwrap_or_default();
 
@@ -426,48 +578,13 @@ pub fn build_overview_with_runtime_signals(
 
     let free_bytes = disk_free_near(&paths.data_dir);
 
-    let mut sys = System::new_all();
-    sys.refresh_all();
-    let logical_processors = system_logical_processors(&sys);
-    let hostname = System::host_name();
-    let mut processes: Vec<RuntimeProcess> = sys
-        .processes()
-        .values()
-        .map(|p| {
-            let mem = p.memory() as f64 / (1024.0 * 1024.0);
-            let raw_cpu = f64::from(p.cpu_usage());
-            RuntimeProcess {
-                pid: p.pid().as_u32(),
-                name: p.name().to_string_lossy().into_owned(),
-                cpu_percent: normalize_process_cpu_to_host_percent(raw_cpu, logical_processors),
-                cpu_raw_percent: Some(round_f64(raw_cpu, 2)),
-                cpu_percent_scope: Some("host_total".into()),
-                cpu_logical_processors: Some(logical_processors),
-                memory_mb: mem,
-            }
-        })
-        .collect();
-    processes.sort_by(|left, right| {
-        right
-            .cpu_percent
-            .partial_cmp(&left.cpu_percent)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| {
-                right
-                    .memory_mb
-                    .partial_cmp(&left.memory_mb)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-    });
-    processes.truncate(60);
-
     let runtime = RuntimeContext {
-        hostname,
+        hostname: runtime_env.hostname.clone(),
         containers,
-        processes: Some(processes),
+        processes: Some(runtime_env.processes.clone()),
     };
 
-    let workspace = build_workspace_map(config, paths)?;
+    let workspace = runtime_env.workspace.clone();
     let projects = workspace.projects.clone();
     let readiness = build_platform_readiness(PlatformReadinessInputs {
         config,

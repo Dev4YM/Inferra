@@ -118,8 +118,17 @@ impl AppContext {
 }
 
 pub fn init_tracing() {
+    // Honor RUST_LOG when it is set and non-empty; otherwise default to a useful
+    // level instead of silence. `EnvFilter::from_default_env()` returns an empty
+    // (log-nothing) filter when RUST_LOG is unset rather than erroring, so we
+    // check the variable explicitly to make request latency and collector
+    // diagnostics visible out of the box.
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(value) if !value.trim().is_empty() => EnvFilter::new(value),
+        _ => EnvFilter::new("info,hyper=warn,tower=warn,tower_http=info,rustls=warn"),
+    };
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(filter)
         .with_target(false)
         .try_init();
 }

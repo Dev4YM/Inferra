@@ -36,6 +36,31 @@ pub fn apply_http_middleware(state: crate::AppState, router: axum::Router) -> ax
             state,
             local_security_middleware,
         ))
+        // Outermost so it times the whole request (including the layers above).
+        .layer(axum::middleware::from_fn(request_timing_middleware))
+}
+
+/// Requests slower than this are logged at `warn` (with the path) so an
+/// overloaded/slow handler is visible in the logs instead of only felt by the
+/// user. Everything else logs at `debug`.
+const SLOW_REQUEST_THRESHOLD_MS: u128 = 750;
+
+/// Log every request's method, path, status, and wall-clock latency. Enabled by
+/// the default `info` tracing filter (see `init_tracing`), so latency is
+/// observable out of the box; slow requests are elevated to `warn`.
+async fn request_timing_middleware(request: Request<Body>, next: Next) -> Response {
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let started = Instant::now();
+    let response = next.run(request).await;
+    let elapsed_ms = started.elapsed().as_millis();
+    let status = response.status().as_u16();
+    if elapsed_ms >= SLOW_REQUEST_THRESHOLD_MS {
+        tracing::warn!(%method, path, status, elapsed_ms, "slow request");
+    } else {
+        tracing::debug!(%method, path, status, elapsed_ms, "request");
+    }
+    response
 }
 
 /// Static UI and root are exempt from loopback/auth checks (matches deprecated Python middleware).

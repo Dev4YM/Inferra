@@ -954,6 +954,7 @@ dependencies = [
  "time",
  "tokio",
  "toml",
+ "tracing",
  "walkdir",
 ]
 
