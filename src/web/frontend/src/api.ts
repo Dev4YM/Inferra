@@ -756,9 +756,11 @@ export type PlatformReadiness = {
   mapped_services: number;
   unmapped_services: number;
   runtime_apps_detected: number;
-  blockers: PlatformReadinessIssue[];
-  next_actions: PlatformReadinessAction[];
-  strengths: string[];
+  // Emitted only when non-empty (backend serde skip_serializing_if =
+  // Vec::is_empty); treat as optional and default to [] at the call site.
+  blockers?: PlatformReadinessIssue[];
+  next_actions?: PlatformReadinessAction[];
+  strengths?: string[];
 };
 
 export type IncidentRow = {

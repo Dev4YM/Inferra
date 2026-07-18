@@ -44,8 +44,18 @@ export function OverviewPageContent({
 }: OverviewPageContentProps) {
   const [quickFilter, setQuickFilter] = useState<"all" | "active" | "degraded">("all");
 
-  const { quick_analysis: quick, dashboard, workspace_projects: projects, experience, runtime: runtimeContext } = data;
-  const readiness = data.readiness ?? legacyReadiness(data);
+  const { quick_analysis: quick, dashboard, experience, runtime: runtimeContext } = data;
+  const projects = data.workspace_projects ?? [];
+  // The backend omits empty readiness arrays (serde skip_serializing_if =
+  // Vec::is_empty), so blockers/next_actions/strengths can be absent. Normalize
+  // to arrays here so the render never reads `.length` of undefined.
+  const readinessRaw = data.readiness ?? legacyReadiness(data);
+  const readiness = {
+    ...readinessRaw,
+    blockers: readinessRaw.blockers ?? [],
+    next_actions: readinessRaw.next_actions ?? [],
+    strengths: readinessRaw.strengths ?? [],
+  };
   const health = dashboard.health ?? {};
   const incidents = dashboard.incidents ?? [];
   const services = dashboard.services ?? [];
@@ -509,8 +519,9 @@ function numberValue(value: unknown): number {
 function legacyReadiness(data: OverviewResponse) {
   const services = data.dashboard.services ?? [];
   const incidents = data.dashboard.incidents ?? [];
-  const unmappedApprox = Math.max(0, services.length - Math.min(data.workspace_projects.length, services.length));
-  const status = services.length === 0 ? "cold" : data.workspace_projects.length === 0 ? "partial" : "ready";
+  const workspaceProjects = data.workspace_projects ?? [];
+  const unmappedApprox = Math.max(0, services.length - Math.min(workspaceProjects.length, services.length));
+  const status = services.length === 0 ? "cold" : workspaceProjects.length === 0 ? "partial" : "ready";
   return {
     status,
     score: status === "ready" ? 70 : status === "partial" ? 45 : 20,
@@ -523,7 +534,7 @@ function legacyReadiness(data: OverviewResponse) {
         ? "A compatibility fallback is active while the running backend catches up with the latest overview contract."
         : "The dashboard can still show baseline state, but the new setup guidance requires the updated Rust runtime.",
     services_observed: services.length,
-    mapped_services: Math.min(data.workspace_projects.length, services.length),
+    mapped_services: Math.min(workspaceProjects.length, services.length),
     unmapped_services: unmappedApprox,
     runtime_apps_detected: 0,
     blockers:
