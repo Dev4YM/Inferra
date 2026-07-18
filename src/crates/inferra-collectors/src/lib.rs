@@ -18,7 +18,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use sysinfo::{Disks, ProcessesToUpdate, System};
+use sysinfo::{
+    CpuRefreshKind, Disks, MemoryRefreshKind, ProcessRefreshKind, ProcessesToUpdate, RefreshKind,
+    System,
+};
 use time::OffsetDateTime;
 use tokio::sync::{watch, RwLock};
 use tokio::task::JoinHandle;
@@ -31,7 +34,6 @@ pub fn normalize_otlp_logs_protobuf_request(payload: &[u8]) -> Result<serde_json
 }
 
 static NEXT_EVENT_ID: AtomicU64 = AtomicU64::new(1);
-static GLOBAL_QUEUE_DEPTH: AtomicI64 = AtomicI64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollectorHealth {
@@ -83,6 +85,9 @@ struct CollectorRuntimeInner {
     stop_sender: Mutex<Option<watch::Sender<bool>>>,
     handles: Mutex<Vec<JoinHandle<()>>>,
     rate_state: Mutex<HashMap<String, CollectorRateState>>,
+    // Per-runtime queue depth (not a process-global static) so multiple
+    // runtime instances and tests cannot stomp each other's counter.
+    queue_depth: AtomicI64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -830,7 +835,7 @@ impl CollectorRuntime {
                 row.status = "stopped".into();
             }
         }
-        GLOBAL_QUEUE_DEPTH.store(0, Ordering::Relaxed);
+        self.inner.queue_depth.store(0, Ordering::Relaxed);
         Ok(())
     }
 
@@ -856,7 +861,7 @@ impl CollectorRuntime {
     }
 
     pub fn queue_depth(&self) -> i64 {
-        GLOBAL_QUEUE_DEPTH.load(Ordering::Relaxed)
+        self.inner.queue_depth.load(Ordering::Relaxed)
     }
 
     pub async fn total_errors(&self) -> i64 {
@@ -985,7 +990,7 @@ impl CollectorRuntime {
             &message,
             trace_id.as_deref(),
         );
-        adjust_queue_depth(1);
+        adjust_queue_depth(&self.inner.queue_depth, 1);
         let result = (|| {
             let mut store =
                 EventsStore::open(events_db)?.context("event store not found for app ingest")?;
@@ -1003,7 +1008,9 @@ impl CollectorRuntime {
                     host_id: "local".into(),
                     event_type: 0,
                     timestamp_source: "collector".into(),
-                    collected_at: timestamp.clone(),
+                    // Ingest time is recorded by the collector, never taken from
+                    // the caller-supplied timestamp (which is spoofable).
+                    collected_at: now_iso(),
                     quality: Some("normalized".into()),
                     structured_data: Some(payload.clone()),
                     raw_offset: None,
@@ -1016,7 +1023,7 @@ impl CollectorRuntime {
                 &ingest_governance(config),
             )
         })();
-        adjust_queue_depth(-1);
+        adjust_queue_depth(&self.inner.queue_depth, -1);
         let result = result?;
         let accepted = result.inserted > 0;
         if result.inserted > 0 {
@@ -1058,9 +1065,9 @@ impl CollectorRuntime {
                 suppressed_noise: 0,
             });
         }
-        adjust_queue_depth(1);
+        adjust_queue_depth(&self.inner.queue_depth, 1);
         let result = persist_events(events_db, config, &built.records);
-        adjust_queue_depth(-1);
+        adjust_queue_depth(&self.inner.queue_depth, -1);
         let result = result?;
         rejected += result.suppressed_duplicates as u64 + result.suppressed_noise as u64;
         if result.inserted > 0 {
@@ -1165,6 +1172,18 @@ impl CollectorRuntime {
         row.status = "unavailable".into();
         row.last_error = Some(reason.to_string());
         row.last_error_at = Some(now_iso());
+    }
+
+    /// Mark a collector's status row not-running when its task exits, so a
+    /// finished (or crashed) task can never keep advertising itself as running.
+    async fn mark_stopped(&self, collector_id: &str) {
+        let mut statuses = self.inner.statuses.write().await;
+        if let Some(row) = statuses.get_mut(collector_id) {
+            row.is_running = false;
+            if row.status == "running" {
+                row.status = "stopped".into();
+            }
+        }
     }
 }
 
@@ -1606,20 +1625,140 @@ fn poll_interval(table: &toml::map::Map<String, TomlValue>, default_seconds: f64
     Duration::from_secs_f64(seconds)
 }
 
+/// Outcome of one poll iteration of the shared collector loop.
+enum PollOutcome {
+    Success,
+    Error(String),
+    Unavailable(String),
+}
+
+/// Ceiling for the per-collector failure backoff (finding: persistently
+/// failing collectors hammered external tools at the raw poll interval).
+const COLLECTOR_BACKOFF_CAP: Duration = Duration::from_secs(300);
+
+/// Minimum spacing between persisted diagnostic reminders while a collector
+/// stays in the same failure state.
+const COLLECTOR_DIAGNOSTIC_REMINDER_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// Consecutive-failure counter driving capped exponential backoff.
+#[derive(Debug, Default)]
+struct CollectorBackoffState {
+    consecutive_failures: u32,
+}
+
+impl CollectorBackoffState {
+    fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
+    fn record_failure(&mut self) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+    }
+
+    fn delay(&self, poll_interval: Duration) -> Duration {
+        apply_backoff_jitter(
+            capped_exponential_backoff(
+                poll_interval,
+                self.consecutive_failures,
+                COLLECTOR_BACKOFF_CAP,
+            ),
+            jitter_seed(),
+        )
+    }
+}
+
+/// `base * 2^(failures-1)` clamped between the base interval and the cap. A
+/// poll interval already above the cap keeps its own pace instead of speeding
+/// up on failure.
+fn capped_exponential_backoff(
+    base: Duration,
+    consecutive_failures: u32,
+    cap: Duration,
+) -> Duration {
+    let exponent = consecutive_failures.saturating_sub(1).min(16);
+    let scaled = base.saturating_mul(1u32 << exponent);
+    scaled.clamp(base, cap.max(base))
+}
+
+/// Add up to +25% deterministic-from-seed jitter so failing collectors do not
+/// retry in lockstep.
+fn apply_backoff_jitter(delay: Duration, seed: u64) -> Duration {
+    let fraction = (seed % 256) as f64 / 255.0;
+    delay.saturating_add(delay.mul_f64(0.25 * fraction))
+}
+
+fn jitter_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .subsec_nanos() as u64
+}
+
+#[derive(Debug, Clone)]
+struct CollectorDiagnosticRecord {
+    kind: String,
+    message: String,
+    persisted_at_ms: i128,
+}
+
+/// Gates persisted `collector_error`/`collector_unavailable` diagnostic events
+/// to state transitions (plus a periodic reminder) instead of every failing
+/// poll, so a persistently failing collector cannot flood the events store.
+/// The in-memory status row is still updated on every failure.
+#[derive(Debug, Default)]
+struct CollectorDiagnosticGate {
+    last: Option<CollectorDiagnosticRecord>,
+}
+
+impl CollectorDiagnosticGate {
+    fn record_success(&mut self) {
+        self.last = None;
+    }
+
+    fn should_persist(&mut self, kind: &str, message: &str, now_ms: i128) -> bool {
+        let persist = match &self.last {
+            None => true,
+            Some(last) => {
+                last.kind != kind
+                    || last.message != message
+                    || now_ms.saturating_sub(last.persisted_at_ms)
+                        >= COLLECTOR_DIAGNOSTIC_REMINDER_INTERVAL.as_millis() as i128
+            }
+        };
+        if persist {
+            self.last = Some(CollectorDiagnosticRecord {
+                kind: kind.to_string(),
+                message: message.to_string(),
+                persisted_at_ms: now_ms,
+            });
+        }
+        persist
+    }
+}
+
+/// Shared poll loop for every polling collector. Centralizes:
+/// - running the blocking `collect` closure on the blocking pool (never on the
+///   async worker), with per-iteration state kept inside the closure;
+/// - supervision: a panic inside `collect` surfaces as a `JoinError` and is
+///   treated as a restartable failure (status row marked error, back off,
+///   continue) instead of silently killing the task;
+/// - capped exponential backoff with jitter on consecutive failures;
+/// - transition-only persisted diagnostics via [`CollectorDiagnosticGate`];
+/// - marking the status row not-running when the loop exits.
 #[allow(clippy::too_many_arguments)]
-async fn run_host_metrics(
+async fn run_collector_poll_loop<F>(
     runtime: CollectorRuntime,
     mut stop_rx: watch::Receiver<bool>,
     events_db: PathBuf,
     incidents_db: PathBuf,
     config: TomlValue,
+    collector_id: &'static str,
+    source_type: &'static str,
     poll_interval: Duration,
-    warn_cpu_percent: f32,
-    warn_memory_percent: f32,
-    warn_disk_percent: f32,
-) {
-    let collector_id = "host_metrics";
-    let source_type = "host";
+    collect: F,
+) where
+    F: FnMut() -> Result<Vec<NewEventRecord>> + Send + 'static,
+{
     let collector = CollectorTaskContext {
         runtime: &runtime,
         events_db: &events_db,
@@ -1637,50 +1776,112 @@ async fn run_host_metrics(
             ..Default::default()
         })
         .await;
-    let mut state = ThresholdState::default();
+    // The closure lives behind Arc<Mutex<..>> so it survives a panicking poll
+    // (spawn_blocking consumes it by value) and keeps its state across polls.
+    let collect = Arc::new(Mutex::new(collect));
+    let mut backoff = CollectorBackoffState::default();
+    let mut diagnostics = CollectorDiagnosticGate::default();
     loop {
         if *stop_rx.borrow() {
             break;
         }
         let observed_at = now_iso();
-        let sample = match tokio::task::spawn_blocking(collect_host_sample).await {
-            Ok(sample) => sample,
-            Err(error) => {
-                record_collector_error(&collector, &format!("host sample task failed: {error}"))
-                    .await;
-                tokio::select! {
-                    _ = stop_rx.changed() => {},
-                    _ = tokio::time::sleep(poll_interval) => {},
+        let collect_for_task = Arc::clone(&collect);
+        let collect_result = tokio::task::spawn_blocking(move || {
+            let mut collect = collect_for_task
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (*collect)()
+        })
+        .await;
+        let outcome = match collect_result {
+            Ok(Ok(events)) => {
+                match handle_collected_events(&collector, observed_at, events).await {
+                    Ok(()) => PollOutcome::Success,
+                    Err(error) => PollOutcome::Error(error),
                 }
-                continue;
+            }
+            Ok(Err(error)) => {
+                let message = format!("{error:#}");
+                match collector_unavailable_reason(collector_id, &message) {
+                    Some(reason) => PollOutcome::Unavailable(reason),
+                    None => PollOutcome::Error(message),
+                }
+            }
+            // A JoinError means the collect closure panicked (or was aborted):
+            // restartable failure, not a dead collector.
+            Err(error) => PollOutcome::Error(format!("collector task failed: {error}")),
+        };
+        let delay = match outcome {
+            PollOutcome::Success => {
+                backoff.record_success();
+                diagnostics.record_success();
+                poll_interval
+            }
+            PollOutcome::Error(message) => {
+                record_collector_error(&collector, &mut diagnostics, &message).await;
+                backoff.record_failure();
+                backoff.delay(poll_interval)
+            }
+            PollOutcome::Unavailable(reason) => {
+                record_collector_unavailable(&collector, &mut diagnostics, &reason).await;
+                backoff.record_failure();
+                backoff.delay(poll_interval)
             }
         };
-        match sample {
-            Ok(sample) => {
-                let events = state
-                    .update_and_build_event(
-                        &sample,
-                        warn_cpu_percent,
-                        warn_memory_percent,
-                        warn_disk_percent,
-                    )
-                    .into_iter()
-                    .collect::<Vec<_>>();
-                handle_collected_events(&collector, observed_at, events).await;
-            }
-            Err(error) => record_collector_error(&collector, &format!("{error:#}")).await,
-        }
         tokio::select! {
             _ = stop_rx.changed() => {},
-            _ = tokio::time::sleep(poll_interval) => {},
+            _ = tokio::time::sleep(delay) => {},
         }
     }
+    runtime.mark_stopped(collector_id).await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_host_metrics(
+    runtime: CollectorRuntime,
+    stop_rx: watch::Receiver<bool>,
+    events_db: PathBuf,
+    incidents_db: PathBuf,
+    config: TomlValue,
+    poll_interval: Duration,
+    warn_cpu_percent: f32,
+    warn_memory_percent: f32,
+    warn_disk_percent: f32,
+) {
+    // Persistent System: sysinfo CPU usage needs two refreshes spaced apart,
+    // so successive polls against the same instance form the measurement pair.
+    let mut system = new_host_sampling_system();
+    let mut state = ThresholdState::default();
+    run_collector_poll_loop(
+        runtime,
+        stop_rx,
+        events_db,
+        incidents_db,
+        config,
+        "host_metrics",
+        "host",
+        poll_interval,
+        move || {
+            let sample = collect_host_sample(&mut system)?;
+            Ok(state
+                .update_and_build_event(
+                    &sample,
+                    warn_cpu_percent,
+                    warn_memory_percent,
+                    warn_disk_percent,
+                )
+                .into_iter()
+                .collect())
+        },
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_process_snapshot(
     runtime: CollectorRuntime,
-    mut stop_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
     events_db: PathBuf,
     incidents_db: PathBuf,
     config: TomlValue,
@@ -1691,71 +1892,38 @@ async fn run_process_snapshot(
     watch_processes: HashSet<String>,
     watch_pids: HashSet<u32>,
 ) {
-    let collector_id = "process";
-    let source_type = "process_snapshot";
-    let collector = CollectorTaskContext {
-        runtime: &runtime,
-        events_db: &events_db,
-        incidents_db: &incidents_db,
-        config: &config,
-        collector_id,
-        source_type,
-    };
-    runtime
-        .upsert_status(CollectorRuntimeRow {
-            collector_id: collector_id.into(),
-            status: "running".into(),
-            source_type: source_type.into(),
-            is_running: true,
-            ..Default::default()
-        })
-        .await;
+    // Persistent System so per-process CPU usage is a delta between polls
+    // instead of the always-zero first reading of a fresh instance.
+    let mut system = new_process_sampling_system();
     let mut seen_hot: HashSet<String> = HashSet::new();
-    loop {
-        if *stop_rx.borrow() {
-            break;
-        }
-        let observed_at = now_iso();
-        let watch_processes = watch_processes.clone();
-        let watch_pids = watch_pids.clone();
-        let mut seen_hot_local = seen_hot.clone();
-        let collect_result = tokio::task::spawn_blocking(move || {
+    run_collector_poll_loop(
+        runtime,
+        stop_rx,
+        events_db,
+        incidents_db,
+        config,
+        "process",
+        "process_snapshot",
+        poll_interval,
+        move || {
             collect_process_events(
+                &mut system,
                 top_n,
                 min_cpu_percent,
                 min_memory_mb,
                 &watch_processes,
                 &watch_pids,
-                &mut seen_hot_local,
+                &mut seen_hot,
             )
-            .map(|events| (events, seen_hot_local))
-        })
-        .await;
-        match collect_result {
-            Ok(Ok((events, updated_seen))) => {
-                seen_hot = updated_seen;
-                handle_collected_events(&collector, observed_at, events).await;
-            }
-            Ok(Err(error)) => record_collector_error(&collector, &format!("{error:#}")).await,
-            Err(error) => {
-                record_collector_error(
-                    &collector,
-                    &format!("process snapshot task failed: {error}"),
-                )
-                .await
-            }
-        }
-        tokio::select! {
-            _ = stop_rx.changed() => {},
-            _ = tokio::time::sleep(poll_interval) => {},
-        }
-    }
+        },
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_linux_syslog(
     runtime: CollectorRuntime,
-    mut stop_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
     events_db: PathBuf,
     incidents_db: PathBuf,
     config: TomlValue,
@@ -1763,49 +1931,31 @@ async fn run_linux_syslog(
     paths: Vec<PathBuf>,
     start_at_end: bool,
 ) {
-    let collector_id = "linux_syslog";
-    let source_type = "syslog";
-    let collector = CollectorTaskContext {
-        runtime: &runtime,
-        events_db: &events_db,
-        incidents_db: &incidents_db,
-        config: &config,
-        collector_id,
-        source_type,
-    };
-    runtime
-        .upsert_status(CollectorRuntimeRow {
-            collector_id: collector_id.into(),
-            status: "running".into(),
-            source_type: source_type.into(),
-            is_running: true,
-            ..Default::default()
-        })
-        .await;
+    let events_db_for_collect = events_db.clone();
     let mut started = false;
-    loop {
-        if *stop_rx.borrow() {
-            break;
-        }
-        let observed_at = now_iso();
-        match collect_syslog_events(&events_db, &paths, start_at_end && !started) {
-            Ok(events) => {
-                started = true;
-                handle_collected_events(&collector, observed_at, events).await;
-            }
-            Err(error) => record_collector_error(&collector, &format!("{error:#}")).await,
-        }
-        tokio::select! {
-            _ = stop_rx.changed() => {},
-            _ = tokio::time::sleep(poll_interval) => {},
-        }
-    }
+    run_collector_poll_loop(
+        runtime,
+        stop_rx,
+        events_db,
+        incidents_db,
+        config,
+        "linux_syslog",
+        "syslog",
+        poll_interval,
+        move || {
+            let events =
+                collect_syslog_events(&events_db_for_collect, &paths, start_at_end && !started)?;
+            started = true;
+            Ok(events)
+        },
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_file_tail(
     runtime: CollectorRuntime,
-    mut stop_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
     events_db: PathBuf,
     incidents_db: PathBuf,
     config: TomlValue,
@@ -1813,40 +1963,31 @@ async fn run_file_tail(
     start_at_end: bool,
     targets: Vec<FileTailTarget>,
 ) {
-    let collector_id = "file";
-    let source_type = "file";
-    let collector = CollectorTaskContext {
-        runtime: &runtime,
-        events_db: &events_db,
-        incidents_db: &incidents_db,
-        config: &config,
-        collector_id,
-        source_type,
-    };
+    let events_db_for_collect = events_db.clone();
     let mut started = false;
-    loop {
-        if *stop_rx.borrow() {
-            break;
-        }
-        let observed_at = now_iso();
-        match collect_file_events(&events_db, &targets, start_at_end && !started) {
-            Ok(events) => {
-                started = true;
-                handle_collected_events(&collector, observed_at, events).await;
-            }
-            Err(error) => record_collector_error(&collector, &format!("{error:#}")).await,
-        }
-        tokio::select! {
-            _ = stop_rx.changed() => {},
-            _ = tokio::time::sleep(poll_interval) => {},
-        }
-    }
+    run_collector_poll_loop(
+        runtime,
+        stop_rx,
+        events_db,
+        incidents_db,
+        config,
+        "file",
+        "file",
+        poll_interval,
+        move || {
+            let events =
+                collect_file_events(&events_db_for_collect, &targets, start_at_end && !started)?;
+            started = true;
+            Ok(events)
+        },
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_journald(
     runtime: CollectorRuntime,
-    mut stop_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
     events_db: PathBuf,
     incidents_db: PathBuf,
     config: TomlValue,
@@ -1857,102 +1998,58 @@ async fn run_journald(
     since: String,
     limit: usize,
 ) {
-    let collector_id = "journald";
-    let source_type = "journald";
-    let collector = CollectorTaskContext {
-        runtime: &runtime,
-        events_db: &events_db,
-        incidents_db: &incidents_db,
-        config: &config,
-        collector_id,
-        source_type,
-    };
-    loop {
-        if *stop_rx.borrow() {
-            break;
-        }
-        let observed_at = now_iso();
-        match collect_journald_events(
-            &events_db,
-            &units,
-            &exclude_units,
-            min_priority,
-            &since,
-            limit,
-        ) {
-            Ok(events) => {
-                handle_collected_events(&collector, observed_at, events).await;
-            }
-            Err(error) => {
-                let message = format!("{error:#}");
-                if let Some(reason) = collector_unavailable_reason(collector_id, &message) {
-                    record_collector_unavailable(&collector, &reason).await;
-                } else {
-                    record_collector_error(&collector, &message).await;
-                }
-            }
-        }
-        tokio::select! {
-            _ = stop_rx.changed() => {},
-            _ = tokio::time::sleep(poll_interval) => {},
-        }
-    }
+    let events_db_for_collect = events_db.clone();
+    run_collector_poll_loop(
+        runtime,
+        stop_rx,
+        events_db,
+        incidents_db,
+        config,
+        "journald",
+        "journald",
+        poll_interval,
+        move || {
+            collect_journald_events(
+                &events_db_for_collect,
+                &units,
+                &exclude_units,
+                min_priority,
+                &since,
+                limit,
+            )
+        },
+    )
+    .await;
 }
 
 async fn run_windows_eventlog(
     runtime: CollectorRuntime,
-    mut stop_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
     events_db: PathBuf,
     incidents_db: PathBuf,
     config: TomlValue,
     poll_interval: Duration,
     channels: Vec<String>,
 ) {
-    let collector_id = "windows_eventlog";
-    let source_type = "eventlog";
-    let collector = CollectorTaskContext {
-        runtime: &runtime,
-        events_db: &events_db,
-        incidents_db: &incidents_db,
-        config: &config,
-        collector_id,
-        source_type,
-    };
-    loop {
-        if *stop_rx.borrow() {
-            break;
-        }
-        let observed_at = now_iso();
-        let events_db_for_collect = events_db.clone();
-        let channels_for_collect = channels.clone();
-        let collect_result = tokio::task::spawn_blocking(move || {
-            collect_windows_eventlog_events(&events_db_for_collect, &channels_for_collect)
-        })
-        .await;
-        match collect_result {
-            Ok(Ok(events)) => {
-                handle_collected_events(&collector, observed_at, events).await;
-            }
-            Ok(Err(error)) => record_collector_error(&collector, &format!("{error:#}")).await,
-            Err(error) => {
-                record_collector_error(
-                    &collector,
-                    &format!("windows eventlog task failed: {error}"),
-                )
-                .await
-            }
-        }
-        tokio::select! {
-            _ = stop_rx.changed() => {},
-            _ = tokio::time::sleep(poll_interval) => {},
-        }
-    }
+    let events_db_for_collect = events_db.clone();
+    run_collector_poll_loop(
+        runtime,
+        stop_rx,
+        events_db,
+        incidents_db,
+        config,
+        "windows_eventlog",
+        "eventlog",
+        poll_interval,
+        move || collect_windows_eventlog_events(&events_db_for_collect, &channels),
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_windows_service(
     runtime: CollectorRuntime,
-    mut stop_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
     events_db: PathBuf,
     incidents_db: PathBuf,
     config: TomlValue,
@@ -1962,55 +2059,37 @@ async fn run_windows_service(
     names: HashSet<String>,
     exclude_names: HashSet<String>,
 ) {
-    let collector_id = "windows_service";
-    let source_type = "service";
-    let collector = CollectorTaskContext {
-        runtime: &runtime,
-        events_db: &events_db,
-        incidents_db: &incidents_db,
-        config: &config,
-        collector_id,
-        source_type,
-    };
-    loop {
-        if *stop_rx.borrow() {
-            break;
-        }
-        let observed_at = now_iso();
-        let events_db_for_collect = events_db.clone();
-        let names = names.clone();
-        let exclude_names = exclude_names.clone();
-        let collect_result = tokio::task::spawn_blocking(move || {
+    let events_db_for_collect = events_db.clone();
+    // The sc.exe qc cache persists across polls so start_type/binary_path are
+    // only re-queried for new services, state changes, or TTL expiry.
+    let mut qc_cache = WindowsServiceQcCache::default();
+    run_collector_poll_loop(
+        runtime,
+        stop_rx,
+        events_db,
+        incidents_db,
+        config,
+        "windows_service",
+        "service",
+        poll_interval,
+        move || {
             collect_windows_service_events(
                 &events_db_for_collect,
                 include_stopped,
                 include_automatic_stopped,
                 &names,
                 &exclude_names,
+                &mut qc_cache,
             )
-        })
-        .await;
-        match collect_result {
-            Ok(Ok(events)) => {
-                handle_collected_events(&collector, observed_at, events).await;
-            }
-            Ok(Err(error)) => record_collector_error(&collector, &format!("{error:#}")).await,
-            Err(error) => {
-                record_collector_error(&collector, &format!("windows service task failed: {error}"))
-                    .await
-            }
-        }
-        tokio::select! {
-            _ = stop_rx.changed() => {},
-            _ = tokio::time::sleep(poll_interval) => {},
-        }
-    }
+        },
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_docker(
     runtime: CollectorRuntime,
-    mut stop_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
     events_db: PathBuf,
     incidents_db: PathBuf,
     config: TomlValue,
@@ -2021,52 +2100,34 @@ async fn run_docker(
     exclude_names: HashSet<String>,
     include_all: bool,
 ) {
-    let collector_id = "docker";
-    let source_type = "container";
-    let collector = CollectorTaskContext {
-        runtime: &runtime,
-        events_db: &events_db,
-        incidents_db: &incidents_db,
-        config: &config,
-        collector_id,
-        source_type,
-    };
-    loop {
-        if *stop_rx.borrow() {
-            break;
-        }
-        let observed_at = now_iso();
-        match collect_docker_events(
-            &events_db,
-            &socket,
-            &include_names,
-            &include_labels,
-            &exclude_names,
-            include_all,
-        ) {
-            Ok(events) => {
-                handle_collected_events(&collector, observed_at, events).await;
-            }
-            Err(error) => {
-                let message = format!("{error:#}");
-                if let Some(reason) = collector_unavailable_reason(collector_id, &message) {
-                    record_collector_unavailable(&collector, &reason).await;
-                } else {
-                    record_collector_error(&collector, &message).await;
-                }
-            }
-        }
-        tokio::select! {
-            _ = stop_rx.changed() => {},
-            _ = tokio::time::sleep(poll_interval) => {},
-        }
-    }
+    let events_db_for_collect = events_db.clone();
+    run_collector_poll_loop(
+        runtime,
+        stop_rx,
+        events_db,
+        incidents_db,
+        config,
+        "docker",
+        "container",
+        poll_interval,
+        move || {
+            collect_docker_events(
+                &events_db_for_collect,
+                &socket,
+                &include_names,
+                &include_labels,
+                &exclude_names,
+                include_all,
+            )
+        },
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn run_kubernetes(
     runtime: CollectorRuntime,
-    mut stop_rx: watch::Receiver<bool>,
+    stop_rx: watch::Receiver<bool>,
     events_db: PathBuf,
     incidents_db: PathBuf,
     config: TomlValue,
@@ -2078,47 +2139,29 @@ async fn run_kubernetes(
     include_pods: bool,
     include_events: bool,
 ) {
-    let collector_id = "kubernetes";
-    let source_type = "kubernetes";
-    let collector = CollectorTaskContext {
-        runtime: &runtime,
-        events_db: &events_db,
-        incidents_db: &incidents_db,
-        config: &config,
-        collector_id,
-        source_type,
-    };
-    loop {
-        if *stop_rx.borrow() {
-            break;
-        }
-        let observed_at = now_iso();
-        match collect_kubernetes_events(
-            &events_db,
-            &namespaces,
-            all_namespaces,
-            &label_selector,
-            limit,
-            include_pods,
-            include_events,
-        ) {
-            Ok(events) => {
-                handle_collected_events(&collector, observed_at, events).await;
-            }
-            Err(error) => {
-                let message = format!("{error:#}");
-                if let Some(reason) = collector_unavailable_reason(collector_id, &message) {
-                    record_collector_unavailable(&collector, &reason).await;
-                } else {
-                    record_collector_error(&collector, &message).await;
-                }
-            }
-        }
-        tokio::select! {
-            _ = stop_rx.changed() => {},
-            _ = tokio::time::sleep(poll_interval) => {},
-        }
-    }
+    let events_db_for_collect = events_db.clone();
+    run_collector_poll_loop(
+        runtime,
+        stop_rx,
+        events_db,
+        incidents_db,
+        config,
+        "kubernetes",
+        "kubernetes",
+        poll_interval,
+        move || {
+            collect_kubernetes_events(
+                &events_db_for_collect,
+                &namespaces,
+                all_namespaces,
+                &label_selector,
+                limit,
+                include_pods,
+                include_events,
+            )
+        },
+    )
+    .await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2158,6 +2201,7 @@ async fn run_app_standalone(
                     &format!("bind standalone app ingest {listen}: {error}"),
                 )
                 .await;
+            state.runtime.mark_stopped("app").await;
             return;
         }
     };
@@ -2177,6 +2221,7 @@ async fn run_app_standalone(
             )
             .await;
     }
+    state.runtime.mark_stopped("app").await;
 }
 
 /// Length-independent byte comparison to avoid leaking token length or a
@@ -2233,11 +2278,14 @@ async fn handle_app_standalone_ingest(
     })))
 }
 
+/// Persist collected events and update the status row. Returns the failure
+/// message instead of recording it so the caller (the shared poll loop) can
+/// apply backoff and transition-only diagnostics.
 async fn handle_collected_events(
     context: &CollectorTaskContext<'_>,
     observed_at: String,
     events: Vec<NewEventRecord>,
-) {
+) -> Result<(), String> {
     if events.is_empty() {
         context
             .runtime
@@ -2249,14 +2297,16 @@ async fn handle_collected_events(
                 Some(observed_at),
             )
             .await;
-        return;
+        return Ok(());
     }
+    let runtime = context.runtime.clone();
     let events_db_owned = context.events_db.to_path_buf();
     let incidents_db_owned = context.incidents_db.to_path_buf();
     let config_owned = context.config.clone();
     let events_owned = events;
     let persist_result = tokio::task::spawn_blocking(move || {
         persist_events_and_reconcile(
+            &runtime,
             &events_db_owned,
             &incidents_db_owned,
             &config_owned,
@@ -2276,42 +2326,76 @@ async fn handle_collected_events(
                     Some(observed_at),
                 )
                 .await;
+            Ok(())
         }
-        Ok(Err(error)) => {
-            record_collector_error(context, &format!("{error:#}")).await;
-        }
-        Err(error) => {
-            record_collector_error(context, &format!("persist task failed: {error}")).await;
-        }
+        Ok(Err(error)) => Err(format!("{error:#}")),
+        Err(error) => Err(format!("persist task failed: {error}")),
     }
 }
 
-async fn record_collector_error(context: &CollectorTaskContext<'_>, error: &str) {
+async fn record_collector_error(
+    context: &CollectorTaskContext<'_>,
+    diagnostics: &mut CollectorDiagnosticGate,
+    error: &str,
+) {
     context
         .runtime
         .record_error(context.collector_id, context.source_type, error)
         .await;
-    let _ = persist_collector_diagnostic_event(context, "collector_error", 3, error);
+    if diagnostics.should_persist("collector_error", error, epoch_millis()) {
+        persist_collector_diagnostic_event(context, "collector_error", 3, error).await;
+    }
 }
 
-async fn record_collector_unavailable(context: &CollectorTaskContext<'_>, reason: &str) {
+async fn record_collector_unavailable(
+    context: &CollectorTaskContext<'_>,
+    diagnostics: &mut CollectorDiagnosticGate,
+    reason: &str,
+) {
     context
         .runtime
         .record_unavailable(context.collector_id, context.source_type, reason)
         .await;
-    let _ = persist_collector_diagnostic_event(context, "collector_unavailable", 1, reason);
+    if diagnostics.should_persist("collector_unavailable", reason, epoch_millis()) {
+        persist_collector_diagnostic_event(context, "collector_unavailable", 1, reason).await;
+    }
 }
 
-fn persist_collector_diagnostic_event(
+/// Persist a diagnostic event on the blocking pool (sync SQLite must never run
+/// on the async executor thread). Persistence failures are ignored: the
+/// in-memory status row already carries the error.
+async fn persist_collector_diagnostic_event(
     context: &CollectorTaskContext<'_>,
     kind: &str,
     severity: i64,
     reason: &str,
-) -> Result<()> {
-    let collector_id = context.collector_id;
-    let source_type = context.source_type;
+) {
+    let event = build_collector_diagnostic_event(
+        context.collector_id,
+        context.source_type,
+        kind,
+        severity,
+        reason,
+    );
+    let runtime = context.runtime.clone();
+    let events_db = context.events_db.to_path_buf();
+    let incidents_db = context.incidents_db.to_path_buf();
+    let config = context.config.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        persist_events_and_reconcile(&runtime, &events_db, &incidents_db, &config, &[event])
+    })
+    .await;
+}
+
+fn build_collector_diagnostic_event(
+    collector_id: &str,
+    source_type: &str,
+    kind: &str,
+    severity: i64,
+    reason: &str,
+) -> NewEventRecord {
     let message = format!("collector {collector_id} {kind}: {reason}");
-    let event = NewEventRecord {
+    NewEventRecord {
         event_id: next_event_id("collector"),
         timestamp: now_iso(),
         service_id: collector_id.to_string(),
@@ -2342,14 +2426,7 @@ fn persist_collector_diagnostic_event(
         signal_kind: "log".into(),
         deployment_environment: None,
         severity_text: None,
-    };
-    persist_events_and_reconcile(
-        context.events_db,
-        context.incidents_db,
-        context.config,
-        &[event],
-    )
-    .map(|_| ())
+    }
 }
 
 fn collector_unavailable_reason(collector_id: &str, message: &str) -> Option<String> {
@@ -2546,8 +2623,34 @@ struct HostSample {
     disks: Vec<DiskSample>,
 }
 
-fn collect_host_sample() -> Result<HostSample> {
-    let mut system = System::new_all();
+/// CPU/memory-only System for host sampling. Primed with an initial refresh so
+/// the first poll against it already completes the refresh pair sysinfo needs
+/// (two refreshes >= 200ms apart) for a meaningful CPU percentage.
+fn new_host_sampling_system() -> System {
+    let mut system = System::new_with_specifics(
+        RefreshKind::new()
+            .with_memory(MemoryRefreshKind::everything())
+            .with_cpu(CpuRefreshKind::everything()),
+    );
+    system.refresh_cpu_usage();
+    system.refresh_memory();
+    system
+}
+
+/// CPU+process System for process snapshots; same priming rationale as
+/// [`new_host_sampling_system`].
+fn new_process_sampling_system() -> System {
+    let mut system = System::new_with_specifics(
+        RefreshKind::new()
+            .with_cpu(CpuRefreshKind::everything())
+            .with_processes(ProcessRefreshKind::everything()),
+    );
+    system.refresh_cpu_usage();
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    system
+}
+
+fn collect_host_sample(system: &mut System) -> Result<HostSample> {
     system.refresh_cpu_usage();
     system.refresh_memory();
     let disks = Disks::new_with_refreshed_list();
@@ -2563,26 +2666,46 @@ fn collect_host_sample() -> Result<HostSample> {
             total_bytes: total,
         });
     }
-    let worst_disk = disk_samples.iter().max_by(|left, right| {
+    Ok(build_host_sample(
+        host_name(),
+        system.global_cpu_usage(),
+        system.total_memory(),
+        system.used_memory(),
+        disk_samples,
+    ))
+}
+
+/// Pure assembly of a host sample from raw readings (unit-tested).
+fn build_host_sample(
+    hostname: String,
+    cpu_percent: f32,
+    total_memory: u64,
+    used_memory: u64,
+    disks: Vec<DiskSample>,
+) -> HostSample {
+    let worst_disk = disks.iter().max_by(|left, right| {
         left.percent
             .partial_cmp(&right.percent)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    Ok(HostSample {
-        hostname: host_name(),
-        cpu_percent: system.global_cpu_usage(),
-        memory_percent: if system.total_memory() == 0 {
+    let disk_percent = worst_disk.map(|disk| disk.percent).unwrap_or(0.0);
+    let disk_free_bytes = worst_disk.map(|disk| disk.free_bytes).unwrap_or(0);
+    HostSample {
+        hostname,
+        cpu_percent,
+        memory_percent: if total_memory == 0 {
             0.0
         } else {
-            ((system.used_memory() as f64 / system.total_memory() as f64) * 100.0) as f32
+            ((used_memory as f64 / total_memory as f64) * 100.0) as f32
         },
-        disk_percent: worst_disk.map(|disk| disk.percent).unwrap_or(0.0),
-        disk_free_bytes: worst_disk.map(|disk| disk.free_bytes).unwrap_or(0),
-        disks: disk_samples,
-    })
+        disk_percent,
+        disk_free_bytes,
+        disks,
+    }
 }
 
 fn collect_process_events(
+    system: &mut System,
     top_n: usize,
     min_cpu_percent: f32,
     min_memory_mb: f64,
@@ -2590,7 +2713,6 @@ fn collect_process_events(
     watch_pids: &HashSet<u32>,
     seen_hot: &mut HashSet<String>,
 ) -> Result<Vec<NewEventRecord>> {
-    let mut system = System::new_all();
     system.refresh_cpu_usage();
     system.refresh_processes(ProcessesToUpdate::All, true);
     let logical_processors = system.cpus().len().max(host_logical_processors()).max(1);
@@ -2804,19 +2926,16 @@ fn collect_syslog_events(
             continue;
         }
         let key = format!("offset:{}", path.display());
-        let mut offset = store
-            .get_collector_state("linux_syslog", &key)?
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
         let metadata = std::fs::metadata(path)
             .with_context(|| format!("read metadata for {}", path.display()))?;
-        // Rotation/truncation guard: if the stored offset now sits beyond the end of
-        // the file, it was rotated or truncated in place. Restart from the beginning
-        // so newly written lines are not skipped until the file grows past the stale
-        // offset again.
-        if offset > metadata.len() {
-            offset = 0;
-        }
+        let identity = file_tail_identity(&metadata);
+        // Rotation guard: reset to the start when the file identity changed
+        // (rename+recreate) or the stored offset sits past EOF (truncation).
+        let mut offset = resolve_tail_offset(
+            store.get_collector_state("linux_syslog", &key)?.as_deref(),
+            identity.as_deref(),
+            metadata.len(),
+        );
         if start_at_end && offset == 0 {
             offset = metadata.len();
         }
@@ -2921,7 +3040,7 @@ fn collect_syslog_events(
         store.set_collector_state(
             "linux_syslog",
             &key,
-            &current_offset.to_string(),
+            &encode_tail_state(current_offset, identity.as_deref()),
             &now_iso(),
         )?;
     }
@@ -2968,21 +3087,24 @@ fn collect_file_events(
             continue;
         }
         let key = format!("offset:file:{}", target.path.display());
-        let mut offset = store
-            .get_collector_state("file", &key)?
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
         let metadata = std::fs::metadata(&target.path)
             .with_context(|| format!("read metadata for {}", target.path.display()))?;
-        // Rotation/truncation guard: a stored offset past the current end means the
-        // file was rotated or truncated in place, so restart from the beginning
-        // instead of silently skipping every future line.
-        if offset > metadata.len() {
-            offset = 0;
-        }
+        let identity = file_tail_identity(&metadata);
+        // Rotation guard: reset to the start when the file identity changed
+        // (rename+recreate) or the stored offset sits past EOF (truncation).
+        let mut offset = resolve_tail_offset(
+            store.get_collector_state("file", &key)?.as_deref(),
+            identity.as_deref(),
+            metadata.len(),
+        );
         if start_at_end && offset == 0 {
             offset = metadata.len();
-            store.set_collector_state("file", &key, &offset.to_string(), &now_iso())?;
+            store.set_collector_state(
+                "file",
+                &key,
+                &encode_tail_state(offset, identity.as_deref()),
+                &now_iso(),
+            )?;
             continue;
         }
         let mut file = std::fs::OpenOptions::new()
@@ -3047,9 +3169,73 @@ fn collect_file_events(
                 message_end_offset,
             ));
         }
-        store.set_collector_state("file", &key, &consumed_offset.to_string(), &now_iso())?;
+        store.set_collector_state(
+            "file",
+            &key,
+            &encode_tail_state(consumed_offset, identity.as_deref()),
+            &now_iso(),
+        )?;
     }
     Ok(events)
+}
+
+/// Stable identity used to detect rename+recreate log rotation: device+inode
+/// on unix; file creation time elsewhere (the Windows volume serial + file
+/// index accessors require the unstable `windows_by_handle` feature). A file
+/// with no obtainable identity falls back to the offset-past-EOF guard only.
+fn file_tail_identity(metadata: &std::fs::Metadata) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!("dev={}:ino={}", metadata.dev(), metadata.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        metadata
+            .created()
+            .ok()
+            .and_then(|created| created.duration_since(UNIX_EPOCH).ok())
+            .map(|since_epoch| format!("created={}", since_epoch.as_nanos()))
+    }
+}
+
+/// Decode persisted tail state and choose the offset to resume from. Legacy
+/// state (plain offset, no identity) keeps the old truncation-only behavior.
+fn resolve_tail_offset(stored: Option<&str>, current_identity: Option<&str>, file_len: u64) -> u64 {
+    let Some(stored) = stored else {
+        return 0;
+    };
+    let (offset, stored_identity) = parse_tail_state(stored);
+    if let (Some(stored_identity), Some(current_identity)) =
+        (stored_identity.as_deref(), current_identity)
+    {
+        if stored_identity != current_identity {
+            return 0;
+        }
+    }
+    if offset > file_len {
+        0
+    } else {
+        offset
+    }
+}
+
+/// Persisted tail state is `"{offset}"` (legacy) or `"{offset}|{identity}"`.
+fn parse_tail_state(raw: &str) -> (u64, Option<String>) {
+    match raw.split_once('|') {
+        Some((offset, identity)) => (
+            offset.trim().parse::<u64>().unwrap_or(0),
+            Some(identity.to_string()).filter(|value| !value.is_empty()),
+        ),
+        None => (raw.trim().parse::<u64>().unwrap_or(0), None),
+    }
+}
+
+fn encode_tail_state(offset: u64, identity: Option<&str>) -> String {
+    match identity {
+        Some(identity) => format!("{offset}|{identity}"),
+        None => offset.to_string(),
+    }
 }
 
 fn collect_journald_events(
@@ -3345,6 +3531,7 @@ fn collect_windows_service_events(
     include_automatic_stopped: bool,
     names: &HashSet<String>,
     exclude_names: &HashSet<String>,
+    qc_cache: &mut WindowsServiceQcCache,
 ) -> Result<Vec<NewEventRecord>> {
     if !cfg!(target_os = "windows") {
         return Ok(vec![]);
@@ -3362,7 +3549,7 @@ fn collect_windows_service_events(
         );
     }
     let mut snapshot = parse_windows_service_snapshot(&String::from_utf8_lossy(&output.stdout));
-    enrich_windows_service_snapshots(&mut snapshot, exclude_names);
+    enrich_windows_service_snapshots(&mut snapshot, exclude_names, qc_cache);
     let current_json =
         serde_json::to_string(&snapshot).context("serialize windows service snapshot")?;
     let previous = store
@@ -4310,13 +4497,68 @@ fn parse_windows_service_snapshot(text: &str) -> HashMap<String, WindowsServiceS
     out
 }
 
+/// `sc.exe qc` output rarely changes, so results are cached per service and
+/// only re-queried for new services, services whose state changed since the
+/// last query, or entries older than the TTL. This replaces the previous
+/// behavior of spawning `sc.exe qc` for every service on every poll.
+const WINDOWS_SERVICE_QC_TTL: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Debug, Default)]
+struct WindowsServiceQcCache {
+    entries: HashMap<String, WindowsServiceQcEntry>,
+}
+
+#[derive(Debug, Clone)]
+struct WindowsServiceQcEntry {
+    display_name: String,
+    start_type: Option<String>,
+    service_start_name: Option<String>,
+    binary_path: Option<String>,
+    state: String,
+    fetched_at_ms: i128,
+}
+
+/// Pure cache decision: reuse the cached qc data only while the service state
+/// is unchanged and the entry is younger than the TTL.
+fn windows_service_qc_cache_usable(
+    entry: Option<&WindowsServiceQcEntry>,
+    current_state: &str,
+    now_ms: i128,
+    ttl_ms: i128,
+) -> bool {
+    entry.is_some_and(|entry| {
+        entry.state == current_state && now_ms.saturating_sub(entry.fetched_at_ms) < ttl_ms
+    })
+}
+
 fn enrich_windows_service_snapshots(
     snapshot: &mut HashMap<String, WindowsServiceSnapshot>,
     exclude_names: &HashSet<String>,
+    qc_cache: &mut WindowsServiceQcCache,
 ) {
+    let now_ms = epoch_millis();
+    let ttl_ms = WINDOWS_SERVICE_QC_TTL.as_millis() as i128;
+    // Drop cache entries for services that no longer exist.
+    qc_cache
+        .entries
+        .retain(|name, _| snapshot.contains_key(name));
     for service in snapshot.values_mut() {
         let service_key = service.name.to_ascii_lowercase();
         if windows_service_excluded(&service_key, &HashSet::new(), exclude_names) {
+            continue;
+        }
+        if windows_service_qc_cache_usable(
+            qc_cache.entries.get(&service.name),
+            &service.state,
+            now_ms,
+            ttl_ms,
+        ) {
+            if let Some(entry) = qc_cache.entries.get(&service.name) {
+                service.display_name = entry.display_name.clone();
+                service.start_type = entry.start_type.clone();
+                service.service_start_name = entry.service_start_name.clone();
+                service.binary_path = entry.binary_path.clone();
+            }
             continue;
         }
         let output = Command::new("sc.exe").args(["qc", &service.name]).output();
@@ -4327,6 +4569,17 @@ fn enrich_windows_service_snapshots(
             continue;
         }
         apply_windows_service_qc(service, &String::from_utf8_lossy(&output.stdout));
+        qc_cache.entries.insert(
+            service.name.clone(),
+            WindowsServiceQcEntry {
+                display_name: service.display_name.clone(),
+                start_type: service.start_type.clone(),
+                service_start_name: service.service_start_name.clone(),
+                binary_path: service.binary_path.clone(),
+                state: service.state.clone(),
+                fetched_at_ms: now_ms,
+            },
+        );
     }
 }
 
@@ -4616,14 +4869,15 @@ fn persist_events(
 }
 
 fn persist_events_and_reconcile(
+    runtime: &CollectorRuntime,
     events_db: &Path,
     incidents_db: &Path,
     config: &TomlValue,
     events: &[NewEventRecord],
 ) -> Result<IngestBatchResult> {
-    adjust_queue_depth(1);
+    adjust_queue_depth(&runtime.inner.queue_depth, 1);
     let result = persist_events(events_db, config, events);
-    adjust_queue_depth(-1);
+    adjust_queue_depth(&runtime.inner.queue_depth, -1);
     let result = result?;
     if result.inserted > 0 {
         reconcile_new_events(events_db, incidents_db, config, &result.inserted_event_ids)?;
@@ -4870,19 +5124,17 @@ fn semantic_fingerprint(
 }
 
 fn now_iso() -> String {
-    OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+    inferra_contracts::time_fmt::now_iso()
 }
 
-fn adjust_queue_depth(delta: i64) {
+fn adjust_queue_depth(queue_depth: &AtomicI64, delta: i64) {
     if delta >= 0 {
-        GLOBAL_QUEUE_DEPTH.fetch_add(delta, Ordering::Relaxed);
+        queue_depth.fetch_add(delta, Ordering::Relaxed);
         return;
     }
-    let previous = GLOBAL_QUEUE_DEPTH.fetch_sub(-delta, Ordering::Relaxed);
+    let previous = queue_depth.fetch_sub(-delta, Ordering::Relaxed);
     if previous <= -delta {
-        GLOBAL_QUEUE_DEPTH.store(0, Ordering::Relaxed);
+        queue_depth.store(0, Ordering::Relaxed);
     }
 }
 

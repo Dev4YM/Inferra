@@ -703,3 +703,198 @@ fn constant_time_eq_matches_only_identical_bytes() {
     assert!(!constant_time_eq(b"", b"shared-token"));
     assert!(constant_time_eq(b"", b""));
 }
+
+#[test]
+fn build_host_sample_computes_memory_percent_and_worst_disk() {
+    let disks = vec![
+        DiskSample {
+            path: "C:\\".into(),
+            percent: 40.0,
+            free_bytes: 600,
+            total_bytes: 1000,
+        },
+        DiskSample {
+            path: "D:\\".into(),
+            percent: 95.0,
+            free_bytes: 50,
+            total_bytes: 1000,
+        },
+    ];
+    let sample = build_host_sample("host-a".into(), 42.5, 1000, 250, disks);
+    assert_eq!(sample.hostname, "host-a");
+    assert_eq!(sample.cpu_percent, 42.5);
+    assert_eq!(sample.memory_percent, 25.0);
+    assert_eq!(sample.disk_percent, 95.0);
+    assert_eq!(sample.disk_free_bytes, 50);
+    assert_eq!(sample.disks.len(), 2);
+}
+
+#[test]
+fn build_host_sample_handles_zero_memory_and_no_disks() {
+    let sample = build_host_sample("host-b".into(), 10.0, 0, 0, Vec::new());
+    assert_eq!(sample.memory_percent, 0.0);
+    assert_eq!(sample.disk_percent, 0.0);
+    assert_eq!(sample.disk_free_bytes, 0);
+}
+
+#[test]
+fn backoff_doubles_per_consecutive_failure_and_caps() {
+    let base = Duration::from_secs(10);
+    let cap = Duration::from_secs(300);
+    assert_eq!(
+        capped_exponential_backoff(base, 1, cap),
+        Duration::from_secs(10)
+    );
+    assert_eq!(
+        capped_exponential_backoff(base, 2, cap),
+        Duration::from_secs(20)
+    );
+    assert_eq!(
+        capped_exponential_backoff(base, 3, cap),
+        Duration::from_secs(40)
+    );
+    // 10s * 2^5 = 320s exceeds the cap.
+    assert_eq!(
+        capped_exponential_backoff(base, 6, cap),
+        Duration::from_secs(300)
+    );
+    assert_eq!(
+        capped_exponential_backoff(base, 30, cap),
+        Duration::from_secs(300)
+    );
+    // A poll interval above the cap keeps its own pace instead of speeding up.
+    let slow = Duration::from_secs(600);
+    assert_eq!(
+        capped_exponential_backoff(slow, 4, cap),
+        Duration::from_secs(600)
+    );
+}
+
+#[test]
+fn backoff_state_resets_on_success() {
+    let mut backoff = CollectorBackoffState::default();
+    backoff.record_failure();
+    backoff.record_failure();
+    backoff.record_failure();
+    assert_eq!(backoff.consecutive_failures, 3);
+    backoff.record_success();
+    assert_eq!(backoff.consecutive_failures, 0);
+}
+
+#[test]
+fn backoff_jitter_stays_within_bounds() {
+    let delay = Duration::from_secs(60);
+    for seed in [0u64, 1, 17, 255, 256, 4095, u64::MAX] {
+        let jittered = apply_backoff_jitter(delay, seed);
+        assert!(jittered >= delay);
+        assert!(jittered <= delay + delay.mul_f64(0.25));
+    }
+}
+
+#[test]
+fn diagnostic_gate_persists_only_on_transition_message_change_or_reminder() {
+    let mut gate = CollectorDiagnosticGate::default();
+    let now = 1_000_000_i128;
+    // First failure: transition into error persists.
+    assert!(gate.should_persist("collector_error", "boom", now));
+    // Same failure repeating shortly after: suppressed.
+    assert!(!gate.should_persist("collector_error", "boom", now + 1_000));
+    // Different message: persists.
+    assert!(gate.should_persist("collector_error", "other boom", now + 2_000));
+    // Same kind+message again: suppressed.
+    assert!(!gate.should_persist("collector_error", "other boom", now + 3_000));
+    // Kind change (error -> unavailable): persists.
+    assert!(gate.should_persist("collector_unavailable", "other boom", now + 4_000));
+    // Periodic reminder after the reminder interval: persists.
+    let reminder = COLLECTOR_DIAGNOSTIC_REMINDER_INTERVAL.as_millis() as i128;
+    assert!(gate.should_persist(
+        "collector_unavailable",
+        "other boom",
+        now + 4_000 + reminder
+    ));
+    // Success clears the gate so the next failure is a transition again.
+    gate.record_success();
+    assert!(gate.should_persist("collector_error", "boom", now + 5_000 + reminder));
+}
+
+#[test]
+fn tail_state_round_trips_offset_and_identity() {
+    assert_eq!(encode_tail_state(42, None), "42");
+    assert_eq!(encode_tail_state(42, Some("dev=1:ino=2")), "42|dev=1:ino=2");
+    assert_eq!(parse_tail_state("42"), (42, None));
+    assert_eq!(
+        parse_tail_state("42|dev=1:ino=2"),
+        (42, Some("dev=1:ino=2".to_string()))
+    );
+    // Malformed offsets fall back to zero instead of failing the poll.
+    assert_eq!(parse_tail_state("not-a-number"), (0, None));
+    assert_eq!(parse_tail_state("42|"), (42, None));
+}
+
+#[test]
+fn resolve_tail_offset_resets_on_identity_change_or_truncation() {
+    // Legacy state without identity keeps the truncation-only behavior.
+    assert_eq!(
+        resolve_tail_offset(Some("100"), Some("created=5"), 200),
+        100
+    );
+    assert_eq!(resolve_tail_offset(Some("100"), Some("created=5"), 50), 0);
+    // Matching identity resumes from the stored offset.
+    assert_eq!(
+        resolve_tail_offset(Some("100|created=5"), Some("created=5"), 200),
+        100
+    );
+    // Rename+recreate: identity changed, restart from the beginning even
+    // though the new file is already larger than the stored offset.
+    assert_eq!(
+        resolve_tail_offset(Some("100|created=5"), Some("created=9"), 200),
+        0
+    );
+    // Truncation with matching identity also restarts.
+    assert_eq!(
+        resolve_tail_offset(Some("100|created=5"), Some("created=5"), 50),
+        0
+    );
+    // No stored state starts from the beginning.
+    assert_eq!(resolve_tail_offset(None, Some("created=5"), 200), 0);
+    // Identity unavailable on the current file: offset-past-EOF guard only.
+    assert_eq!(resolve_tail_offset(Some("100|created=5"), None, 200), 100);
+}
+
+#[test]
+fn windows_service_qc_cache_reused_only_for_fresh_unchanged_state() {
+    let entry = WindowsServiceQcEntry {
+        display_name: "SQL Server".into(),
+        start_type: Some("automatic".into()),
+        service_start_name: Some("LocalSystem".into()),
+        binary_path: Some("C:\\sqlservr.exe".into()),
+        state: "running".into(),
+        fetched_at_ms: 1_000,
+    };
+    let ttl_ms = WINDOWS_SERVICE_QC_TTL.as_millis() as i128;
+    // Unknown service: query.
+    assert!(!windows_service_qc_cache_usable(
+        None, "running", 2_000, ttl_ms
+    ));
+    // Fresh entry with unchanged state: reuse.
+    assert!(windows_service_qc_cache_usable(
+        Some(&entry),
+        "running",
+        2_000,
+        ttl_ms
+    ));
+    // State changed since the last qc: re-query.
+    assert!(!windows_service_qc_cache_usable(
+        Some(&entry),
+        "stopped",
+        2_000,
+        ttl_ms
+    ));
+    // TTL expired: re-query even with unchanged state.
+    assert!(!windows_service_qc_cache_usable(
+        Some(&entry),
+        "running",
+        1_000 + ttl_ms,
+        ttl_ms
+    ));
+}

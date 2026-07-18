@@ -9,6 +9,7 @@ anyhow = { workspace = true }
 axum = { workspace = true }
 base64 = "0.22"
 inferra-config = { path = "../inferra-config" }
+inferra-contracts = { path = "../inferra-contracts" }
 inferra-core = { path = "../inferra-core" }
 inferra-storage = { path = "../inferra-storage" }
 opentelemetry-proto = { version = "0.32.0", default-features = false, features = ["gen-tonic-messages", "logs"] }

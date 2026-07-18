@@ -42,7 +42,7 @@ pub fn build_new_event_records_from_otlp_logs_json(
     let mut out = OtlpLogsBuildResult::default();
     let lim = max_records.max(1);
 
-    for rl in resource_logs {
+    for (resource_index, rl) in resource_logs.iter().enumerate() {
         let Some(rl) = rl.as_object() else {
             out.rejected_log_records += 1;
             continue;
@@ -61,7 +61,7 @@ pub fn build_new_event_records_from_otlp_logs_json(
             .cloned()
             .unwrap_or_default();
 
-        for sl in scope_logs {
+        for (scope_index, sl) in scope_logs.iter().enumerate() {
             let Some(sl) = sl.as_object() else {
                 out.rejected_log_records += 1;
                 continue;
@@ -73,12 +73,18 @@ pub fn build_new_event_records_from_otlp_logs_json(
                 .cloned()
                 .unwrap_or_default();
 
-            for lr in log_records {
+            for (record_index, lr) in log_records.iter().enumerate() {
                 if out.records.len() >= lim {
-                    out.rejected_log_records += 1;
-                    continue;
+                    // Limit reached: count everything left over by length
+                    // instead of iterating (and building) each record.
+                    out.rejected_log_records += (log_records.len() - record_index) as u64;
+                    out.rejected_log_records +=
+                        scope_logs_record_count(&scope_logs[scope_index + 1..]);
+                    out.rejected_log_records +=
+                        resource_logs_record_count(&resource_logs[resource_index + 1..]);
+                    return Ok(out);
                 }
-                let Some(rec) = log_record_to_new_event(&lr, &base_flat, &scope) else {
+                let Some(rec) = log_record_to_new_event(lr, &base_flat, &scope) else {
                     out.rejected_log_records += 1;
                     continue;
                 };
@@ -88,6 +94,36 @@ pub fn build_new_event_records_from_otlp_logs_json(
     }
 
     Ok(out)
+}
+
+/// Total log records in a `scopeLogs` slice (a malformed entry counts as one).
+fn scope_logs_record_count(scope_logs: &[Value]) -> u64 {
+    scope_logs
+        .iter()
+        .map(|sl| match sl.as_object() {
+            Some(sl) => sl
+                .get("logRecords")
+                .and_then(|v| v.as_array())
+                .map(|records| records.len() as u64)
+                .unwrap_or(0),
+            None => 1,
+        })
+        .sum()
+}
+
+/// Total log records in a `resourceLogs` slice (a malformed entry counts as one).
+fn resource_logs_record_count(resource_logs: &[Value]) -> u64 {
+    resource_logs
+        .iter()
+        .map(|rl| match rl.as_object() {
+            Some(rl) => rl
+                .get("scopeLogs")
+                .and_then(|v| v.as_array())
+                .map(|scopes| scope_logs_record_count(scopes))
+                .unwrap_or(0),
+            None => 1,
+        })
+        .sum()
 }
 
 /// Decode OTLP protobuf into the same JSON shape used by the existing OTLP/HTTP JSON ingest path.
@@ -648,6 +684,36 @@ mod tests {
         assert_eq!(r.span_id.as_deref(), Some(sid));
         assert_eq!(r.severity, 3);
         assert_eq!(r.deployment_environment.as_deref(), Some("staging"));
+    }
+
+    #[test]
+    fn otlp_limit_stops_processing_and_counts_remainder_by_length() {
+        let record = |body: &str| {
+            json!({
+                "body": {"stringValue": body}
+            })
+        };
+        let payload = json!({
+            "resourceLogs": [
+                {
+                    "scopeLogs": [
+                        {"logRecords": [record("r1"), record("r2")]},
+                        {"logRecords": [record("r3")]}
+                    ]
+                },
+                {
+                    "scopeLogs": [
+                        {"logRecords": [record("r4"), record("r5")]}
+                    ]
+                }
+            ]
+        });
+        let out = build_new_event_records_from_otlp_logs_json(&payload, 1).expect("parse");
+        assert_eq!(out.records.len(), 1);
+        assert_eq!(out.records[0].message, "r1");
+        // The four remaining records are counted from array lengths without
+        // being built.
+        assert_eq!(out.rejected_log_records, 4);
     }
 
     #[test]
