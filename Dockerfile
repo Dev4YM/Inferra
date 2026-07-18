@@ -8,10 +8,33 @@ RUN npm run build
 FROM rust:1.88-bookworm AS rust-builder
 
 WORKDIR /build
+# Prime a cached dependency layer: manifests plus stub sources compile every
+# third-party dependency once, so later source-only edits reuse this layer.
 COPY src/Cargo.toml src/Cargo.lock ./src/
+COPY src/crates/inferra-contracts/Cargo.toml ./src/crates/inferra-contracts/
+COPY src/crates/inferra-config/Cargo.toml ./src/crates/inferra-config/
+COPY src/crates/inferra-storage/Cargo.toml ./src/crates/inferra-storage/
+COPY src/crates/inferra-collectors/Cargo.toml ./src/crates/inferra-collectors/
+COPY src/crates/inferra-core/Cargo.toml ./src/crates/inferra-core/
+COPY src/crates/inferra-api/Cargo.toml ./src/crates/inferra-api/
+COPY src/crates/inferra-cli/Cargo.toml ./src/crates/inferra-cli/
+COPY src/crates/inferra-windows-service/Cargo.toml ./src/crates/inferra-windows-service/
+RUN set -eux; \
+    for crate in contracts config storage collectors core api windows-service; do \
+        mkdir -p "src/crates/inferra-${crate}/src"; \
+        touch "src/crates/inferra-${crate}/src/lib.rs"; \
+    done; \
+    mkdir -p src/crates/inferra-cli/src; \
+    printf 'fn main() {}\n' > src/crates/inferra-cli/src/main.rs; \
+    cargo build --manifest-path src/Cargo.toml -p inferra-cli --release; \
+    rm -rf src/crates/*/src
+
+# Real sources: drop the stub fingerprints so workspace crates rebuild, while
+# the dependency artifacts above stay cached.
 COPY src/crates ./src/crates/
 COPY src/config ./src/config/
-RUN cargo build --manifest-path src/Cargo.toml -p inferra-cli --release
+RUN rm -rf src/target/release/.fingerprint/inferra-* \
+    && cargo build --manifest-path src/Cargo.toml -p inferra-cli --release
 
 FROM debian:bookworm-slim
 

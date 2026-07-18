@@ -1,89 +1,45 @@
 from __future__ import annotations
 
+import importlib.util
 import os
 import re
-import sys
 from pathlib import Path
 
 import pytest
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-
 # ---------------------------------------------------------------------------
-# Retired Python engine quarantine
+# Legacy packaging-tooling guard
 # ---------------------------------------------------------------------------
-# Inferra's incident engine was originally implemented in Python under
-# ``deprecated/python_packages`` (top-level packages: config, core, reasoning,
-# runtime, storage, ai, collectors, web). That engine has been retired and
-# reimplemented in the Rust workspace under ``src/``. The Python package tree is
-# no longer shipped (it is removed / gitignored), so the large body of legacy
-# Python tests that import those modules can no longer execute.
+# The retired Python incident engine (and the large legacy test suite that
+# exercised it) has been deleted; the shipping runtime is the Rust workspace
+# under ``src/``. A few CLI-contract and Windows-service packaging tests still
+# import the ``inferra_legacy`` developer-tooling package, which is not part of
+# a fresh checkout (it only exists on machines where the legacy tooling is
+# installed). Skip collection of those modules when the package is unavailable
+# so ``pytest tests`` collects and runs cleanly everywhere.
 #
-# These legacy tests are intentionally NOT deleted, but they must not masquerade
-# as a live suite. We detect whether the retired package tree is actually
-# present: when it is absent we skip collection of any test module that imports
-# one of the retired top-level packages, so ``pytest`` collects and runs cleanly
-# against the Rust-facing tests that remain live (e.g.
-# ``tests/unit/test_rust_packaging_contracts.py`` and
-# ``tests/integration/test_rust_api.py``). If the Python engine tree is ever
-# restored, those tests become collectable again automatically.
-_LEGACY_PY_PACKAGES = _REPO_ROOT / "deprecated" / "python_packages"
-# Top-level packages that made up the retired Python engine (the directories
-# under ``deprecated/python_packages``). Any test importing one of these targets
-# the retired engine.
-_RETIRED_TOP_LEVEL_PACKAGES = (
-    "ai",
-    "analysis",
-    "cli_core",
-    "collectors",
-    "config",
-    "core",
-    "events",
-    "explanation",
-    "normalization",
-    "reasoning",
-    "runtime",
-    "storage",
-    "web",
-)
+# Set ``INFERRA_SKIP_LEGACY_TOOLING_TESTS=1`` to force the guard on even when
+# ``inferra_legacy`` is importable locally (reproduces CI / fresh-checkout
+# behavior).
 
 
-def _legacy_engine_available() -> bool:
-    """Return True only if the retired Python engine package tree is present.
-
-    Set ``INFERRA_QUARANTINE_LEGACY_PY_TESTS=1`` to force the quarantine on even
-    when a local copy of the retired tree happens to be present (useful for
-    reproducing the CI / fresh-checkout behavior, where ``deprecated/`` is
-    gitignored and therefore absent).
-    """
-    if os.environ.get("INFERRA_QUARANTINE_LEGACY_PY_TESTS", "").strip().lower() in {
+def _legacy_tooling_available() -> bool:
+    if os.environ.get("INFERRA_SKIP_LEGACY_TOOLING_TESTS", "").strip().lower() in {
         "1",
         "true",
         "yes",
         "on",
     }:
         return False
-    if not _LEGACY_PY_PACKAGES.is_dir():
-        return False
-    return any((_LEGACY_PY_PACKAGES / pkg).is_dir() for pkg in _RETIRED_TOP_LEVEL_PACKAGES)
+    return importlib.util.find_spec("inferra_legacy") is not None
 
 
-_LEGACY_ENGINE_AVAILABLE = _legacy_engine_available()
+_LEGACY_TOOLING_AVAILABLE = _legacy_tooling_available()
 
-# Only wire the legacy import root onto sys.path when the retired engine is
-# genuinely present. Inserting it unconditionally (as this file used to do)
-# pointed at a deleted tree and made a dead suite look importable.
-if _LEGACY_ENGINE_AVAILABLE and str(_LEGACY_PY_PACKAGES) not in sys.path:
-    sys.path.insert(0, str(_LEGACY_PY_PACKAGES))
+_LEGACY_IMPORT_RE = re.compile(r"^\s*(?:from|import)\s+inferra_legacy\b", re.MULTILINE)
 
 
-_LEGACY_IMPORT_RE = re.compile(
-    r"^\s*(?:from|import)\s+(?:" + "|".join(_RETIRED_TOP_LEVEL_PACKAGES) + r")\b",
-    re.MULTILINE,
-)
-
-
-def _imports_retired_engine(path: Path) -> bool:
+def _imports_legacy_tooling(path: Path) -> bool:
     try:
         source = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
@@ -92,17 +48,11 @@ def _imports_retired_engine(path: Path) -> bool:
 
 
 def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
-    """Quarantine tests targeting the retired Python engine.
-
-    When the legacy package tree is absent, any test module that imports one of
-    the retired top-level packages is skipped at collection time so it does not
-    surface as a spurious import error.
-    """
-    if _LEGACY_ENGINE_AVAILABLE:
+    if _LEGACY_TOOLING_AVAILABLE:
         return None
     path = Path(collection_path)
     if path.is_file() and path.suffix == ".py" and path.name != "conftest.py":
-        if _imports_retired_engine(path):
+        if _imports_legacy_tooling(path):
             return True
     return None
 

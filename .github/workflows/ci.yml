@@ -55,6 +55,12 @@ jobs:
       - name: Build frontend
         working-directory: src/web/frontend
         run: npm run build
+      - name: Lint frontend
+        working-directory: src/web/frontend
+        run: npm run lint
+      - name: Test frontend
+        working-directory: src/web/frontend
+        run: npm run test
 
   rust-coverage:
     name: Rust coverage (llvm-cov)
@@ -67,14 +73,36 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-llvm-cov
+      # Coverage floor ratcheted 45 -> 55 (2026-07); tune upward as workspace coverage grows.
       - name: Generate LCOV and enforce minimum line coverage
-        run: cargo llvm-cov test --manifest-path src/Cargo.toml --workspace --lcov --output-path lcov.info --fail-under-lines 45
+        run: cargo llvm-cov test --manifest-path src/Cargo.toml --workspace --lcov --output-path lcov.info --fail-under-lines 55
       - name: Print coverage summary
         run: cargo llvm-cov report --manifest-path src/Cargo.toml --summary-only
       - uses: actions/upload-artifact@v4
         with:
           name: rust-lcov
           path: lcov.info
+
+  dependency-audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      # Blocking: fails the build on any RustSec *vulnerability* (warnings such as
+      # unmaintained/unsound advisories are reported but do not fail). The
+      # crossbeam-epoch (RUSTSEC-2026-0204) and quinn-proto (RUSTSEC-2026-0185)
+      # advisories were cleared by bumping src/Cargo.lock.
+      - name: Cargo audit (RustSec advisories)
+        run: cargo audit --file src/Cargo.lock
+      # Blocking: fails on any high-or-above npm advisory. The vite advisory
+      # (GHSA-v6wh-96g9-6wx3 / GHSA-fx2h-pf6j-xcff) was cleared by bumping vite.
+      - name: npm audit (high and above)
+        working-directory: src/web/frontend
+        run: npm audit --audit-level=high
 
   docs:
     name: Docs strict build

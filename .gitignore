@@ -22,6 +22,7 @@ target/
 .idea/
 .vscode/
 .cursor/
+.agents/
 Thumbs.db
 Desktop.ini
 .env

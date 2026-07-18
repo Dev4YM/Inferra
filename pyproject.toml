@@ -34,13 +34,9 @@ testpaths = ["tests"]
 asyncio_mode = "auto"
 markers = [
     "integration: tests that need optional deps or longer runtime",
-    "legacy_archive: deprecated Python archive tests retained for regression/reference only",
-    "legacy_runtime: deprecated Python FastAPI/runtime integration tests",
-    "perf: performance budgets; run explicitly or in CI perf job",
+    "legacy_runtime: legacy packaging-tooling CLI smoke tests (require inferra_legacy)",
     "windows: Windows-specific paths or collectors",
     "linux: Linux-specific collectors or paths",
-    "determinism: long-run determinism checks",
-    "chaos: resilience and failure-injection scenarios",
 ]
 filterwarnings = [
     "ignore::DeprecationWarning:websockets",

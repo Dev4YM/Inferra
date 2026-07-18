@@ -1,8 +1,8 @@
 site_name: Inferra
 site_description: Local-first runtime intelligence control plane
 
-repo_url: ""
-edit_uri: ""
+repo_url: https://github.com/Dev4YM/Inferra
+edit_uri: edit/main/docs/
 
 docs_dir: docs
 site_dir: site
