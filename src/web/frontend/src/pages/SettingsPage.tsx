@@ -10,9 +10,10 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { PageHeader } from "@/components/layout/page-header";
-import { ErrorState, LoadingState } from "@/components/feedback/states";
+import { CardSkeleton, ErrorState, MetricGridSkeleton } from "@/components/feedback/states";
 import type { Mode } from "@/lib/experience";
 import type { Theme } from "@/lib/theme";
+import { useAiStatus } from "@/lib/ai-status";
 import { useApiMutation, useApiQuery } from "@/lib/query";
 import { RuntimeStatusCard } from "@/components/inferra/health";
 import { formatDisplayValue } from "@/lib/format";
@@ -32,6 +33,8 @@ export function SettingsPage({
   );
   const [text, setText] = useState("");
   const [apiToken, setApiToken] = useState(() => getInferraAuthToken());
+  // Unified AI provider state shared with Overview, Control, and AI Investigator.
+  const unifiedAi = useAiStatus();
 
   useEffect(() => {
     if (settings.data) {
@@ -43,7 +46,11 @@ export function SettingsPage({
     return (
       <div className="space-y-6">
         <PageHeader title="Settings" subtitle="Inferra configuration and persisted experience modes." mode={mode} />
-        <LoadingState title="Loading configuration" />
+        <MetricGridSkeleton />
+        <div className="grid gap-4 xl:grid-cols-[minmax(0,0.9fr)_minmax(0,1.1fr)]">
+          <CardSkeleton lines={7} />
+          <CardSkeleton lines={10} />
+        </div>
       </div>
     );
   }
@@ -103,7 +110,21 @@ export function SettingsPage({
 
       <div className="dashboard-grid">
         <RuntimeStatusCard icon={RadioTower} label="Collectors" value={collectors ? "Configured" : "Default"} tone="info" detail="Runtime, logs, containers, and process inputs." />
-        <RuntimeStatusCard icon={Bot} label="LLM provider" value={formatDisplayValue(String(ai?.provider ?? "local"))} tone="info" detail={formatDisplayValue(String(ai?.model ?? ai?.investigate_model ?? "model resolved by backend"))} />
+        <RuntimeStatusCard
+          icon={Bot}
+          label="LLM provider"
+          value={
+            unifiedAi.enabled
+              ? formatDisplayValue(unifiedAi.provider ?? String(ai?.provider ?? "local"))
+              : "Disabled"
+          }
+          tone={unifiedAi.tone === "success" ? "success" : unifiedAi.tone === "warning" ? "warning" : "secondary"}
+          detail={
+            unifiedAi.enabled
+              ? `${unifiedAi.label} · ${unifiedAi.model ?? formatDisplayValue(String(ai?.model ?? ai?.investigate_model ?? "model resolved by backend"))}`
+              : unifiedAi.reason ?? "AI is disabled in config."
+          }
+        />
         <RuntimeStatusCard icon={Database} label="Retention" value={formatDisplayValue(String(retention?.days ?? retention?.max_days ?? "default"))} tone="secondary" detail="Local-first storage retention policy." />
         <RuntimeStatusCard icon={Shield} label="Developer mode" value={mode === "developer" ? "Enabled" : "Hidden"} tone={mode === "developer" ? "warning" : "success"} detail={String(experience?.show_raw_evidence_by_default ?? false) === "true" ? "Raw evidence shown by default." : "Progressive disclosure enabled."} />
       </div>
@@ -118,7 +139,7 @@ export function SettingsPage({
               <div className="flex items-center justify-between gap-3">
                 <div>
                   <p className="font-medium">Theme</p>
-                  <p className="text-muted-foreground">Light is the default, with a persistent dark option for operators who prefer it.</p>
+                  <p className="text-muted-foreground">Dark is the default, with a persistent light option for operators who prefer it.</p>
                 </div>
                 <div className="flex gap-2">
                   <Button

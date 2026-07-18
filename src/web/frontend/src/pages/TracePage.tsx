@@ -5,12 +5,13 @@ import { toast } from "sonner";
 
 import { apiTraceTimelinePath, type TraceTimelineResponse } from "@/api";
 import { PageHeader } from "@/components/layout/page-header";
-import { EmptyState, ErrorState, LoadingState } from "@/components/feedback/states";
+import { EmptyState, ErrorState, MetricGridSkeleton, TableSkeleton } from "@/components/feedback/states";
 import { RuntimeStatusCard } from "@/components/inferra/health";
 import { TimelineView } from "@/components/inferra/timeline";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import type { Mode } from "@/lib/experience";
 import { formatDisplayValue, formatRelativeDate, formatSeverity } from "@/lib/format";
@@ -91,7 +92,8 @@ export function TracePage({ mode }: { mode: Mode }) {
     return (
       <div className="space-y-6">
         <PageHeader title="Trace timeline" subtitle="Loading the chronological event stream for this trace." mode={mode} />
-        <LoadingState title="Loading trace timeline" />
+        <MetricGridSkeleton />
+        <TableSkeleton rows={8} cols={4} />
       </div>
     );
   }
@@ -250,9 +252,8 @@ export function TracePage({ mode }: { mode: Mode }) {
                   value={searchText}
                   onChange={(event) => setSearchText(event.target.value)}
                 />
-                <select
+                <Select
                   aria-label="Filter trace rows by service"
-                  className="h-11 rounded-xl border border-input bg-secondary/50 px-3 text-sm"
                   value={serviceFilter}
                   onChange={(event) => setServiceFilter(event.target.value)}
                 >
@@ -262,10 +263,9 @@ export function TracePage({ mode }: { mode: Mode }) {
                       {service.label} ({service.count})
                     </option>
                   ))}
-                </select>
-                <select
+                </Select>
+                <Select
                   aria-label="Filter trace rows by environment"
-                  className="h-11 rounded-xl border border-input bg-secondary/50 px-3 text-sm"
                   value={environmentFilter}
                   onChange={(event) => setEnvironmentFilter(event.target.value)}
                 >
@@ -275,10 +275,9 @@ export function TracePage({ mode }: { mode: Mode }) {
                       {environment.label} ({environment.count})
                     </option>
                   ))}
-                </select>
-                <select
+                </Select>
+                <Select
                   aria-label="Filter trace rows by source"
-                  className="h-11 rounded-xl border border-input bg-secondary/50 px-3 text-sm"
                   value={sourceFilter}
                   onChange={(event) => setSourceFilter(event.target.value)}
                 >
@@ -288,10 +287,9 @@ export function TracePage({ mode }: { mode: Mode }) {
                       {source.label} ({source.count})
                     </option>
                   ))}
-                </select>
-                <select
+                </Select>
+                <Select
                   aria-label="Filter trace rows by minimum severity"
-                  className="h-11 rounded-xl border border-input bg-secondary/50 px-3 text-sm"
                   value={severityFilter}
                   onChange={(event) => setSeverityFilter(event.target.value)}
                 >
@@ -300,7 +298,7 @@ export function TracePage({ mode }: { mode: Mode }) {
                   <option value="2">warn+</option>
                   <option value="3">error+</option>
                   <option value="4">critical</option>
-                </select>
+                </Select>
               </div>
               <div className="flex flex-wrap gap-2">
                 <Button

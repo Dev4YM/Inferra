@@ -23,12 +23,13 @@ export type TimelinePoint = {
   critical?: number;
 };
 
+/** Theme-aware chart colors; the `--chart-*` tokens are defined per theme in index.css. */
 const CHART_COLORS = {
-  critical: "var(--critical)",
-  error: "#9a3412",
-  warn: "var(--warning)",
-  info: "var(--muted-foreground)",
-  debug: "var(--border)",
+  critical: "var(--chart-critical)",
+  error: "var(--chart-error)",
+  warn: "var(--chart-warn)",
+  info: "var(--chart-info)",
+  debug: "var(--chart-debug)",
   accent: "var(--accent)",
 };
 

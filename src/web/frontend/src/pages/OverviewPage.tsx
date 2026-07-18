@@ -10,10 +10,12 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { PageHeader } from "@/components/layout/page-header";
 import { CodeBlock, DataRow, FilterBar, FilterChip } from "@/components/layout/console-patterns";
-import { EmptyState, ErrorState, LoadingState, MetricGridSkeleton } from "@/components/feedback/states";
+import { CardSkeleton, EmptyState, ErrorState, MetricGridSkeleton } from "@/components/feedback/states";
+import { UpdatedIndicator } from "@/components/feedback/updated-indicator";
 import { formatDisplayValue, formatRiskTone, formatRelativeDate } from "@/lib/format";
 import { shortTraceId } from "@/lib/observability";
 import { isAdvancedMode } from "@/lib/experience";
+import { useAiStatus } from "@/lib/ai-status";
 import { useInferraRuntime } from "@/lib/inferra-runtime";
 import { summarizeCollectorFleet } from "@/lib/collectors";
 import { useApiQuery } from "@/lib/query";
@@ -28,6 +30,7 @@ export type OverviewPageContentProps = {
   runtimeState?: "loading" | "online" | "degraded" | "auth_required" | "offline";
   onRefresh?: () => void;
   isRefreshing?: boolean;
+  updatedAt?: number;
 };
 
 export function OverviewPageContent({
@@ -37,6 +40,7 @@ export function OverviewPageContent({
   runtimeState = "online",
   onRefresh,
   isRefreshing = false,
+  updatedAt,
 }: OverviewPageContentProps) {
   const [quickFilter, setQuickFilter] = useState<"all" | "active" | "degraded">("all");
 
@@ -76,11 +80,17 @@ export function OverviewPageContent({
       : fleet.unsupported
         ? `Collectors nominal - ${fleet.unsupported} unsupported on this host`
         : "Collectors nominal";
-  const aiState = health.ai_enabled
-    ? health.ai_available
-      ? { label: "Ready", variant: "success" as const }
-      : { label: "Degraded", variant: "warning" as const }
-    : { label: "Off", variant: "secondary" as const };
+  // Unified AI provider state (shared with Control, Settings, AI Investigator)
+  // so all surfaces agree; the dashboard health payload is only the fallback.
+  const unifiedAi = useAiStatus();
+  const aiState =
+    unifiedAi.state === "loading" || unifiedAi.state === "unknown"
+      ? health.ai_enabled
+        ? health.ai_available
+          ? { label: "Ready", variant: "success" as const }
+          : { label: "Degraded", variant: "warning" as const }
+        : { label: "Off", variant: "secondary" as const }
+      : { label: unifiedAi.label, variant: unifiedAi.tone };
 
   return (
     <div className="space-y-5">
@@ -89,12 +99,15 @@ export function OverviewPageContent({
         subtitle="Current runtime situation and where to look next."
         mode={quick.mode}
         actions={
-          onRefresh ? (
-            <Button variant="outline" size="sm" onClick={onRefresh}>
-              <RefreshCcw className={`size-4 ${isRefreshing ? "animate-spin" : ""}`} />
-              Refresh
-            </Button>
-          ) : null
+          <div className="flex flex-wrap items-center gap-2">
+            <UpdatedIndicator updatedAt={updatedAt} isFetching={isRefreshing} />
+            {onRefresh ? (
+              <Button variant="outline" size="sm" onClick={onRefresh}>
+                <RefreshCcw className={`size-4 ${isRefreshing ? "animate-spin" : ""}`} />
+                Refresh
+              </Button>
+            ) : null}
+          </div>
         }
       />
 
@@ -234,7 +247,7 @@ export function OverviewPageContent({
           label="AI"
           value={aiState.label}
           tone={aiState.variant === "warning" ? "warning" : aiState.variant === "success" ? "success" : "secondary"}
-          detail={health.ai_reason ?? "Read-only investigation"}
+          detail={unifiedAi.reason ?? health.ai_reason ?? "Read-only investigation"}
         />
       </div>
 
@@ -392,15 +405,21 @@ export function OverviewPageContent({
 
 export function OverviewPage({ mode }: { mode: Mode }) {
   const inferraRuntime = useInferraRuntime();
-  const overview = useApiQuery<OverviewResponse>("/api/overview", { staleTime: 15_000 });
-  const collectors = useApiQuery<{ collectors: CollectorRow[]; queue_depth: number }>("/api/collectors", { staleTime: 15_000 });
+  const overview = useApiQuery<OverviewResponse>("/api/overview", { staleTime: 15_000, refetchInterval: 30_000 });
+  const collectors = useApiQuery<{ collectors: CollectorRow[]; queue_depth: number }>("/api/collectors", {
+    staleTime: 15_000,
+    refetchInterval: 30_000,
+  });
 
   if (overview.isLoading && !overview.data) {
     return (
       <div className="space-y-6">
         <PageHeader title="Overview" subtitle="Current runtime situation and where to look next." mode={mode} />
         <MetricGridSkeleton />
-        <LoadingState title="Loading snapshot" />
+        <div className="grid gap-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(320px,0.8fr)]">
+          <CardSkeleton lines={6} />
+          <CardSkeleton lines={5} />
+        </div>
       </div>
     );
   }
@@ -426,6 +445,7 @@ export function OverviewPage({ mode }: { mode: Mode }) {
       runtimeState={inferraRuntime.state}
       onRefresh={() => void overview.reload({ silent: true })}
       isRefreshing={overview.isRefreshing}
+      updatedAt={overview.dataUpdatedAt}
     />
   );
 }

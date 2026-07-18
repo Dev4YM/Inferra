@@ -25,7 +25,8 @@ import { Td, Th, Table, TableWrap } from "@/components/ui/table";
 import { Textarea } from "@/components/ui/textarea";
 import { PageHeader } from "@/components/layout/page-header";
 import { FilterBar, FilterChip } from "@/components/layout/console-patterns";
-import { EmptyState, ErrorState, LoadingState } from "@/components/feedback/states";
+import { CardSkeleton, EmptyState, ErrorState, LoadingState, MetricGridSkeleton, TableSkeleton } from "@/components/feedback/states";
+import { UpdatedIndicator } from "@/components/feedback/updated-indicator";
 import { InvestigationView } from "@/components/investigation/investigation-view";
 import { AlternativeHypotheses, HypothesisPanel, SuggestedChecks } from "@/components/inferra/incident";
 import { IncidentStateTimeline } from "@/components/inferra/timeline";
@@ -38,14 +39,17 @@ import { buildTracePath } from "@/lib/observability";
 import { useApiMutation, useApiQuery } from "@/lib/query";
 
 export function IncidentsPage({ mode }: { mode: Mode }) {
-  const incidents = useApiQuery<{ incidents: IncidentRow[] }>("/api/incidents");
+  const incidents = useApiQuery<{ incidents: IncidentRow[] }>("/api/incidents", {
+    staleTime: 10_000,
+    refetchInterval: 15_000,
+  });
   const [stateFilter, setStateFilter] = useState<"all" | "open" | "resolved">("open");
 
   if (incidents.isLoading && !incidents.data) {
     return (
       <div className="space-y-6">
         <PageHeader title="Incidents" subtitle="Active investigations and their latest evidence." mode={mode} />
-        <LoadingState title="Loading incidents" />
+        <TableSkeleton rows={8} cols={6} />
       </div>
     );
   }
@@ -72,10 +76,13 @@ export function IncidentsPage({ mode }: { mode: Mode }) {
         subtitle="Open failures, severity, and evidence routes."
         mode={mode}
         actions={
-          <Button variant="outline" size="sm" onClick={() => void incidents.reload({ silent: true })}>
-            <RefreshCcw className={`size-4 ${incidents.isRefreshing ? "animate-spin" : ""}`} />
-            Refresh
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <UpdatedIndicator updatedAt={incidents.dataUpdatedAt} isFetching={incidents.isFetching} />
+            <Button variant="outline" size="sm" onClick={() => void incidents.reload({ silent: true })}>
+              <RefreshCcw className={`size-4 ${incidents.isRefreshing ? "animate-spin" : ""}`} />
+              Refresh
+            </Button>
+          </div>
         }
       />
 
@@ -211,11 +218,24 @@ export function IncidentDetailPage({ mode }: { mode: Mode }) {
     const fromInvestigation = displayedInvestigation?.output.next_steps ?? [];
     if (fromInvestigation.length) return fromInvestigation;
     const fromHypotheses = detail.data?.hypotheses.flatMap((hypothesis) => hypothesis.suggested_checks ?? []) ?? [];
-    return [...new Set(fromHypotheses)].map((check) => ({ title: check, reason: check }));
+    // Backend suggested_checks are a single instruction sentence each; render it
+    // once as the title (the card only shows `reason` when it adds detail, so
+    // duplicating the string produced the same line twice in the UI).
+    return [...new Set(fromHypotheses)].map((check) => ({ title: check }));
   }, [detail.data?.hypotheses, displayedInvestigation]);
 
   if (!incidentId) return <EmptyState title="Missing incident id" description="Select an incident from the list first." />;
-  if (detail.isLoading && !detail.data) return <LoadingState title="Loading incident" />;
+  if (detail.isLoading && !detail.data) {
+    return (
+      <div className="space-y-6">
+        <MetricGridSkeleton />
+        <div className="content-grid">
+          <CardSkeleton lines={8} />
+          <CardSkeleton lines={6} />
+        </div>
+      </div>
+    );
+  }
   if (detail.errorMessage && !detail.data) return <ErrorState description={detail.errorMessage} onRetry={() => void detail.reload()} />;
   if (!detail.data) return <EmptyState title="No incident data" description="Inferra could not load the incident details." />;
 

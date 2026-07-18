@@ -100,9 +100,12 @@ export function InferraRuntimeBanner({ runtime }: { runtime: InferraRuntimeSnaps
 
 function DetailRow({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex items-start justify-between gap-4 rounded-md border border-border bg-panel-inset px-3 py-2 text-sm">
-      <span className="text-muted-foreground">{label}</span>
-      <span className="max-w-[65%] text-right font-data text-xs leading-5 break-all">{value}</span>
+    <div className="flex items-center justify-between gap-4 rounded-md border border-border bg-panel-inset px-3 py-2 text-sm">
+      <span className="shrink-0 text-muted-foreground">{label}</span>
+      {/* Long paths truncate on one line instead of wrapping mid-word; the full value stays available on hover. */}
+      <span className="min-w-0 truncate text-right font-data text-xs leading-5" title={value}>
+        {value}
+      </span>
     </div>
   );
 }

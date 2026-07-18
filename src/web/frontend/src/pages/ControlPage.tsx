@@ -10,9 +10,10 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { PageHeader } from "@/components/layout/page-header";
-import { ErrorState, LoadingState } from "@/components/feedback/states";
+import { CardSkeleton, ErrorState, MetricGridSkeleton } from "@/components/feedback/states";
 import type { Mode } from "@/lib/experience";
 import { formatDisplayValue } from "@/lib/format";
+import { useAiStatus } from "@/lib/ai-status";
 import { WindowsUpdaterNoiseControl } from "@/components/inferra/noise-controls";
 import { summarizeCollectorFleet } from "@/lib/collectors";
 import { useInferraRuntime } from "@/lib/inferra-runtime";
@@ -22,14 +23,18 @@ import { TimelineView } from "@/components/inferra/timeline";
 export function ControlPage({ mode }: { mode: Mode }) {
   const runtime = useInferraRuntime();
   const collectors = useApiQuery<{ collectors: CollectorRow[]; queue_depth: number }>("/api/collectors");
-  const ai = useApiQuery<AiStatus>("/api/ai/status");
+  const ai = useApiQuery<AiStatus>("/api/ai/status", { staleTime: 15_000, refetchInterval: 30_000 });
   const doctor = useApiQuery<AiDoctorResponse>("/api/ai/doctor");
   const scanner = useApiQuery<ScannerStatusResponse>("/api/scanner/status", { staleTime: 15_000 });
   const collectorLogs = useApiQuery<{ logs: EventRow[] }>("/api/logs?search=collector&limit=25", { staleTime: 20_000 });
   const action = useApiMutation(async (verb: "start" | "stop") => postJson(`/api/collectors/${verb}`, {}));
   const scannerRun = useApiMutation(async () => postJson("/api/scanner/run", {}));
-  const aiMetric = ai.data?.enabled ? (ai.data.available ? "ready" : "degraded") : "disabled";
-  const aiMetricNote = ai.data?.enabled ? (ai.data?.resolved_model ?? ai.data?.model ?? "No model") : "AI is disabled in config";
+  // Unified AI state shared with Overview, Settings, and AI Investigator.
+  const unifiedAi = useAiStatus();
+  const aiMetric = unifiedAi.label;
+  const aiMetricNote = unifiedAi.enabled
+    ? unifiedAi.model ?? "No model"
+    : unifiedAi.reason ?? "AI is disabled in config";
   const collectorRows = collectors.data?.collectors ?? [];
   const fleet = summarizeCollectorFleet(collectorRows);
   const problemCollectors = collectorRows.filter((collector) => (collector.error_count ?? 0) > 0 || Boolean(collector.last_error));
@@ -65,7 +70,11 @@ export function ControlPage({ mode }: { mode: Mode }) {
       <div className="space-y-6">
         <PageHeader title="Control" subtitle="Manage Inferra itself — collectors, AI provider, and storage policy." mode={mode} />
         <InferraRuntimePanel runtime={runtime} />
-        <LoadingState title="Loading control plane" />
+        <MetricGridSkeleton />
+        <div className="grid gap-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(360px,1fr)]">
+          <CardSkeleton lines={7} />
+          <CardSkeleton lines={5} />
+        </div>
       </div>
     );
   }
@@ -391,7 +400,7 @@ function Metric({ title, value, note }: { title: string; value: string; note: st
 
 function StatusRow({ label, value }: { label: string; value: string }) {
   return (
-    <div className="flex items-center justify-between gap-4 rounded-xl border border-border bg-panel-inset px-3 py-2">
+    <div className="flex items-center justify-between gap-4 rounded-md border border-border bg-panel-inset px-3 py-2">
       <span className="text-muted-foreground">{label}</span>
       <span className="font-medium text-right">{value}</span>
     </div>

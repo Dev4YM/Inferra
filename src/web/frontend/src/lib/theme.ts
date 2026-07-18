@@ -4,7 +4,7 @@ export type Theme = "light" | "dark";
 
 const THEME_KEY = "inferra.theme";
 
-export function useTheme(initial: Theme = "light"): [Theme, (theme: Theme) => void] {
+export function useTheme(initial: Theme = "dark"): [Theme, (theme: Theme) => void] {
   const [theme, setTheme] = useState<Theme>(() => {
     if (typeof window === "undefined") return initial;
     const stored = window.localStorage.getItem(THEME_KEY);

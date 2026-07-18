@@ -1,38 +1,62 @@
-import { Activity, Bot, RotateCcw, Send, Square } from "lucide-react";
+import { Bot, RotateCcw, Send, Square } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { toast } from "sonner";
 
 import type { AiDoctorResponse, AiGeneration, AiGenerationsResponse, IncidentRow, InvestigationResponse, ServiceRow } from "@/api";
-import { aiRequestTimeoutMs, errorMessage, fetchJson, postInvestigateStream, postJson } from "@/api";
+import { ApiError, aiRequestTimeoutMs, errorMessage, fetchJson, postInvestigateStream, postJson } from "@/api";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { Select } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
 import { PageHeader } from "@/components/layout/page-header";
-import { ErrorState, LoadingState } from "@/components/feedback/states";
+import { CardSkeleton, ErrorState } from "@/components/feedback/states";
 import { InvestigationView } from "@/components/investigation/investigation-view";
 import type { Mode } from "@/lib/experience";
 import { isAdvancedMode } from "@/lib/experience";
+import { useAiStatus } from "@/lib/ai-status";
 import { formatDisplayValue } from "@/lib/format";
 import { useApiMutation, useApiQuery } from "@/lib/query";
 
+function scopeFromSearchParams(searchParams: URLSearchParams): string {
+  const explicit = searchParams.get("scope");
+  if (explicit) return explicit;
+  const incident = searchParams.get("incident");
+  return incident ? `incident:${incident}` : "overview";
+}
+
 export function AiInvestigatorPage({ mode }: { mode: Mode }) {
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [question, setQuestion] = useState("What should I inspect first?");
-  const [scope, setScope] = useState(() => {
-    const incident = searchParams.get("incident");
-    return incident ? `incident:${incident}` : "overview";
-  });
+  // The investigation scope lives in the URL so views are shareable and Back
+  // restores the previous scope.
+  const scope = scopeFromSearchParams(searchParams);
+  const setScope = useCallback(
+    (next: string) => {
+      setSearchParams(
+        (current) => {
+          const sp = new URLSearchParams(current);
+          sp.delete("incident");
+          if (next === "overview") sp.delete("scope");
+          else sp.set("scope", next);
+          return sp;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
+  );
   const [monitorSeconds, setMonitorSeconds] = useState(5);
   const [result, setResult] = useState<InvestigationResponse | null>(null);
   const [streamTranscript, setStreamTranscript] = useState("");
   const [streamBusy, setStreamBusy] = useState(false);
   const streamAbortRef = useRef<AbortController | null>(null);
-  const lastInvestigationMethodRef = useRef<"ask" | "stream" | "report">("ask");
+  const lastInvestigationMethodRef = useRef<"ask" | "report">("ask");
   const doctor = useApiQuery<AiDoctorResponse>("/api/ai/doctor");
+  const unifiedAi = useAiStatus();
   const incidents = useApiQuery<{ incidents: IncidentRow[] }>("/api/incidents");
   const services = useApiQuery<{ services: ServiceRow[] }>("/api/services");
   const savedGenerations = useApiQuery<AiGenerationsResponse>(
@@ -51,11 +75,8 @@ export function AiInvestigatorPage({ mode }: { mode: Mode }) {
       ),
   );
 
-  const ask = useCallback(async () => {
-    lastInvestigationMethodRef.current = "ask";
-    try {
-      setStreamTranscript("");
-      const next = await askMutation.run({ question, scope, mode, monitor_seconds: monitorSeconds });
+  const handleInvestigationResult = useCallback(
+    (next: InvestigationResponse) => {
       setResult(next);
       void savedGenerations.reload({ silent: true });
       if (next.warnings?.length) {
@@ -63,13 +84,17 @@ export function AiInvestigatorPage({ mode }: { mode: Mode }) {
       } else if (!next.used_ai) {
         toast.message("Deterministic fallback used.", { description: next.fallback_reason || "AI was unavailable." });
       }
-    } catch (error) {
-      toast.error("Investigation request failed", { description: errorMessage(error) });
-    }
-  }, [askMutation, mode, monitorSeconds, question, savedGenerations, scope]);
+    },
+    [savedGenerations],
+  );
 
-  const askStream = useCallback(async () => {
-    lastInvestigationMethodRef.current = "stream";
+  /**
+   * Single Ask action: streams over SSE by default and transparently falls
+   * back to the non-streaming endpoint when the stream fails to start or
+   * breaks (unless the operator cancelled it).
+   */
+  const ask = useCallback(async () => {
+    lastInvestigationMethodRef.current = "ask";
     streamAbortRef.current?.abort();
     const controller = new AbortController();
     streamAbortRef.current = controller;
@@ -85,26 +110,30 @@ export function AiInvestigatorPage({ mode }: { mode: Mode }) {
         },
         controller.signal,
       );
-      setResult(next);
-      void savedGenerations.reload({ silent: true });
-      if (next.warnings?.length) {
-        toast.warning("The AI response needed recovery before it could be shown.", { description: next.warnings.join(" ") });
-      } else if (!next.used_ai) {
-        toast.message("Deterministic fallback used.", { description: next.fallback_reason || "AI was unavailable." });
-      } else {
-        toast.success("Streamed investigation complete");
-      }
+      handleInvestigationResult(next);
     } catch (error) {
       if (error instanceof Error && error.name === "AbortError") {
-        toast.message("Stream cancelled");
-      } else {
-        toast.error("Stream investigation failed", { description: errorMessage(error) });
+        toast.message("Investigation cancelled");
+        return;
+      }
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403 || error.status === 429)) {
+        // Auth / rate-limit failures will fail the fallback too; surface directly.
+        toast.error("Investigation request failed", { description: errorMessage(error) });
+        return;
+      }
+      toast.message("Streaming unavailable — retrying without streaming.", { description: errorMessage(error) });
+      setStreamTranscript("");
+      try {
+        const next = await askMutation.run({ question, scope, mode, monitor_seconds: monitorSeconds });
+        handleInvestigationResult(next);
+      } catch (fallbackError) {
+        toast.error("Investigation request failed", { description: errorMessage(fallbackError) });
       }
     } finally {
       setStreamBusy(false);
       streamAbortRef.current = null;
     }
-  }, [mode, monitorSeconds, question, savedGenerations, scope]);
+  }, [askMutation, handleInvestigationResult, mode, monitorSeconds, question, scope]);
 
   const cancelStream = useCallback(() => {
     streamAbortRef.current?.abort();
@@ -125,27 +154,23 @@ export function AiInvestigatorPage({ mode }: { mode: Mode }) {
   }, [monitorSeconds, reportMutation, savedGenerations, scope]);
 
   const refreshInvestigation = useCallback(() => {
-    const method = lastInvestigationMethodRef.current;
-    if (method === "stream") {
-      void askStream();
-      return;
-    }
-    if (method === "report" && scope.startsWith("incident:")) {
+    if (lastInvestigationMethodRef.current === "report" && scope.startsWith("incident:")) {
       void runReport();
       return;
     }
     void ask();
-  }, [ask, askStream, runReport, scope]);
+  }, [ask, runReport, scope]);
 
   useEffect(() => () => streamAbortRef.current?.abort(), []);
 
+  // Inbound `?incident=` links prefill the question and normalize to `?scope=`.
   useEffect(() => {
     const incident = searchParams.get("incident");
     if (incident) {
-      setScope(`incident:${incident}`);
       setQuestion(`What caused incident ${incident} and what should I check first?`);
+      setScope(`incident:${incident}`);
     }
-  }, [searchParams]);
+  }, [searchParams, setScope]);
 
   useEffect(() => {
     setResult(null);
@@ -164,7 +189,7 @@ export function AiInvestigatorPage({ mode }: { mode: Mode }) {
     <div className="space-y-6">
       <PageHeader title="AI Investigator" subtitle="Read-only investigation with cited evidence and retry-aware fallback handling." mode={mode} />
 
-      {doctor.isLoading && !doctor.data ? <LoadingState title="Checking AI provider" /> : null}
+      {doctor.isLoading && !doctor.data ? <CardSkeleton lines={3} /> : null}
       {doctor.errorMessage && !doctor.data ? <ErrorState description={doctor.errorMessage} onRetry={() => void doctor.reload()} /> : null}
 
       {doctor.data ? (
@@ -180,7 +205,7 @@ export function AiInvestigatorPage({ mode }: { mode: Mode }) {
               · {doctor.data.allow_remote ? "remote allowed" : "local only"}
             </AlertDescription>
             <div className="flex flex-wrap gap-2">
-              <Badge variant={doctor.data.available ? "success" : "warning"}>{doctor.data.available ? "available" : "degraded"}</Badge>
+              <Badge variant={unifiedAi.tone}>{unifiedAi.label}</Badge>
               <Badge variant={doctor.data.redact_raw_logs ? "success" : "destructive"}>
                 {doctor.data.redact_raw_logs ? "redaction on" : "redaction off"}
               </Badge>
@@ -212,7 +237,7 @@ export function AiInvestigatorPage({ mode }: { mode: Mode }) {
               <span className="whitespace-nowrap">Runtime monitor (s)</span>
               <Input
                 aria-label="Investigation monitor seconds"
-                className="h-11 w-20"
+                className="w-20"
                 type="number"
                 min={0}
                 max={180}
@@ -220,9 +245,9 @@ export function AiInvestigatorPage({ mode }: { mode: Mode }) {
                 onChange={(e) => setMonitorSeconds(Math.min(180, Math.max(0, Number(e.target.value) || 0)))}
               />
             </label>
-            <select
+            <Select
               aria-label="AI investigation scope"
-              className="h-11 min-w-[220px] rounded-xl border border-input bg-secondary/50 px-3 text-sm"
+              className="min-w-[220px]"
               value={scope}
               onChange={(event) => setScope(event.target.value)}
             >
@@ -238,24 +263,15 @@ export function AiInvestigatorPage({ mode }: { mode: Mode }) {
                   Service · {service.service_id}
                 </option>
               ))}
-            </select>
+            </Select>
             <Button onClick={() => void ask()} disabled={askMutation.isPending || streamBusy || !question.trim()}>
-              {askMutation.isPending ? <RotateCcw className="size-4 animate-spin" /> : <Send className="size-4" />}
+              {askMutation.isPending || streamBusy ? <RotateCcw className="size-4 animate-spin" /> : <Send className="size-4" />}
               Ask
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              onClick={() => void askStream()}
-              disabled={streamBusy || askMutation.isPending || !question.trim()}
-            >
-              {streamBusy ? <RotateCcw className="size-4 animate-spin" /> : <Activity className="size-4" />}
-              Ask (stream)
             </Button>
             {streamBusy ? (
               <Button type="button" variant="ghost" size="sm" onClick={() => cancelStream()}>
                 <Square className="size-4" />
-                Cancel stream
+                Cancel
               </Button>
             ) : null}
             {scope.startsWith("incident:") ? (
@@ -275,7 +291,7 @@ export function AiInvestigatorPage({ mode }: { mode: Mode }) {
             <CardTitle>Live stream (model tokens)</CardTitle>
           </CardHeader>
           <CardContent>
-            <pre className="max-h-56 overflow-auto rounded-xl border border-border bg-muted/40 p-3 text-xs leading-relaxed text-muted-foreground">
+            <pre className="max-h-56 overflow-auto rounded-md border border-border bg-panel-inset p-3 text-xs leading-relaxed text-muted-foreground">
               {streamTranscript || (streamBusy ? "… waiting for tokens" : "")}
             </pre>
             <p className="mt-2 text-xs text-muted-foreground">
@@ -299,7 +315,7 @@ export function AiInvestigatorPage({ mode }: { mode: Mode }) {
               <button
                 key={generation.generation_id}
                 type="button"
-                className="flex w-full items-center justify-between gap-3 rounded-xl border border-border bg-panel-inset p-3 text-left text-sm transition hover:bg-secondary/40"
+                className="flex w-full items-center justify-between gap-3 rounded-md border border-border bg-panel-inset p-3 text-left text-sm transition hover:bg-secondary/40"
                 onClick={() => setResult(hydrateSavedGeneration(generation))}
               >
                 <span className="min-w-0">

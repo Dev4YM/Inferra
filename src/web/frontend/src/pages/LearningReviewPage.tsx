@@ -33,13 +33,15 @@ import {
   saveAdaptiveReviewView,
   setAdaptiveArtifactState,
   setAdaptiveArtifactsStateBulk,
-  useAdaptiveReviewView,
+  // Aliased because the API helper is not a React hook despite the `use` prefix.
+  useAdaptiveReviewView as markAdaptiveReviewViewUsed,
 } from "@/api";
 import { PageHeader } from "@/components/layout/page-header";
-import { EmptyState, ErrorState, LoadingState } from "@/components/feedback/states";
+import { CardSkeleton, EmptyState, ErrorState, MetricGridSkeleton } from "@/components/feedback/states";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ConfirmDialog } from "@/components/ui/confirm-dialog";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { JsonInspector } from "@/components/ui/json-inspector";
@@ -50,6 +52,14 @@ import { formatDisplayValue, formatRelativeDate } from "@/lib/format";
 import { useApiMutation, useApiQuery } from "@/lib/query";
 
 type ArtifactDetail = AdaptiveDetector | AdaptiveTemplate | AdaptiveComposition | AdaptiveEdgeProfile;
+
+/** Destructive actions gated behind an explicit confirmation dialog. */
+type PendingConfirm =
+  | { kind: "reject" }
+  | { kind: "disable" }
+  | { kind: "bulk-reject" }
+  | { kind: "bulk-disable" }
+  | { kind: "delete-view" };
 
 type ArtifactRecord = {
   key: string;
@@ -103,7 +113,7 @@ export function LearningReviewPage({ mode }: { mode: Mode }) {
     }) => saveAdaptiveReviewView(args),
   );
   const deleteViewMutation = useApiMutation(async (viewId: string) => deleteAdaptiveReviewView(viewId));
-  const useViewMutation = useApiMutation(async (viewId: string) => useAdaptiveReviewView(viewId));
+  const useViewMutation = useApiMutation(async (viewId: string) => markAdaptiveReviewViewUsed(viewId));
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [search, setSearch] = useState("");
@@ -112,6 +122,7 @@ export function LearningReviewPage({ mode }: { mode: Mode }) {
   const [viewName, setViewName] = useState("");
   const [viewDescription, setViewDescription] = useState("");
   const [viewReviewer, setViewReviewer] = useState("");
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
 
   const artifacts = useMemo(() => flattenArtifacts(review.data), [review.data]);
   const comparisonRows = review.data?.comparison_rows ?? [];
@@ -408,11 +419,66 @@ export function LearningReviewPage({ mode }: { mode: Mode }) {
     }
   };
 
+  const resolvePendingConfirm = async () => {
+    const pending = pendingConfirm;
+    if (!pending) return;
+    setPendingConfirm(null);
+    if (pending.kind === "reject") await submitDecision("reject");
+    else if (pending.kind === "disable") await submitRuntimeAction("disable");
+    else if (pending.kind === "bulk-reject") await submitBulkDecision("reject");
+    else if (pending.kind === "bulk-disable") await submitBulkRuntimeAction("disable");
+    else if (pending.kind === "delete-view") await deleteCurrentView();
+  };
+
+  const confirmCopy = (): { title: string; description: string; confirmLabel: string } => {
+    const selectedCount = selectedComparisonRows.length;
+    const artifactLabel = selectedArtifact?.label ?? "this artifact";
+    const viewLabel = savedViews.find((view) => view.view_id === activeViewId)?.name ?? "this saved view";
+    switch (pendingConfirm?.kind) {
+      case "reject":
+        return {
+          title: `Reject ${artifactLabel}?`,
+          description: "Rejection records a durable review decision and retires this artifact's runtime influence.",
+          confirmLabel: "Reject artifact",
+        };
+      case "disable":
+        return {
+          title: `Disable ${artifactLabel}?`,
+          description: "The artifact stops influencing correlation until an operator explicitly re-enables it.",
+          confirmLabel: "Disable artifact",
+        };
+      case "bulk-reject":
+        return {
+          title: `Reject ${selectedCount} selected artifact${selectedCount === 1 ? "" : "s"}?`,
+          description: "Every selected artifact is marked rejected and its runtime influence is retired in one audited step.",
+          confirmLabel: "Reject selected",
+        };
+      case "bulk-disable":
+        return {
+          title: `Disable ${selectedCount} selected artifact${selectedCount === 1 ? "" : "s"}?`,
+          description: "Every selected artifact is hard-disabled at runtime regardless of its review state.",
+          confirmLabel: "Disable selected",
+        };
+      case "delete-view":
+        return {
+          title: `Delete saved view "${viewLabel}"?`,
+          description: "The persisted cohort, its search state, and reviewer assignment are removed. Artifacts themselves are not touched.",
+          confirmLabel: "Delete view",
+        };
+      default:
+        return { title: "", description: "", confirmLabel: "Confirm" };
+    }
+  };
+
   if (review.isLoading && !review.data) {
     return (
       <div className="space-y-6">
         <PageHeader title="Learning review" subtitle="Operator review queue for adaptive learning artifacts." mode={mode} />
-        <LoadingState title="Loading adaptive review workflow" />
+        <MetricGridSkeleton />
+        <div className="grid gap-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(360px,0.8fr)]">
+          <CardSkeleton lines={8} />
+          <CardSkeleton lines={6} />
+        </div>
       </div>
     );
   }
@@ -508,7 +574,7 @@ export function LearningReviewPage({ mode }: { mode: Mode }) {
                 <Eye className="size-4" />
                 Watch selected
               </Button>
-              <Button variant="destructive" onClick={() => void submitBulkDecision("reject")} disabled={busy || !selectedComparisonRows.length}>
+              <Button variant="destructive" onClick={() => setPendingConfirm({ kind: "bulk-reject" })} disabled={busy || !selectedComparisonRows.length}>
                 <ThumbsDown className="size-4" />
                 Reject selected
               </Button>
@@ -520,7 +586,7 @@ export function LearningReviewPage({ mode }: { mode: Mode }) {
                 <Activity className="size-4" />
                 Enable selected
               </Button>
-              <Button variant="destructive" onClick={() => void submitBulkRuntimeAction("disable")} disabled={busy || !selectedComparisonRows.length}>
+              <Button variant="destructive" onClick={() => setPendingConfirm({ kind: "bulk-disable" })} disabled={busy || !selectedComparisonRows.length}>
                 <CircleOff className="size-4" />
                 Disable selected
               </Button>
@@ -607,7 +673,7 @@ export function LearningReviewPage({ mode }: { mode: Mode }) {
                 <Button variant="outline" onClick={() => setActiveViewId(null)} disabled={busy || !activeViewId}>
                   New view
                 </Button>
-                <Button variant="destructive" onClick={() => void deleteCurrentView()} disabled={busy || !activeViewId}>
+                <Button variant="destructive" onClick={() => setPendingConfirm({ kind: "delete-view" })} disabled={busy || !activeViewId}>
                   Delete view
                 </Button>
               </div>
@@ -620,7 +686,7 @@ export function LearningReviewPage({ mode }: { mode: Mode }) {
                       onClick={() => void applySavedView(view)}
                       className={`w-full rounded-md border p-4 text-left transition ${
                         activeViewId === view.view_id
-                          ? "border-sky-400/35 bg-sky-400/10"
+                          ? "border-accent/40 bg-accent/10"
                           : "border-border bg-panel-inset hover:border-border hover:bg-background/50"
                       }`}
                     >
@@ -911,7 +977,7 @@ export function LearningReviewPage({ mode }: { mode: Mode }) {
                         <Eye className="size-4" />
                         Watch
                       </Button>
-                      <Button variant="destructive" onClick={() => void submitDecision("reject")} disabled={busy}>
+                      <Button variant="destructive" onClick={() => setPendingConfirm({ kind: "reject" })} disabled={busy}>
                         <ThumbsDown className="size-4" />
                         Reject
                       </Button>
@@ -936,7 +1002,7 @@ export function LearningReviewPage({ mode }: { mode: Mode }) {
                       </Button>
                       <Button
                         variant="destructive"
-                        onClick={() => void submitRuntimeAction("disable")}
+                        onClick={() => setPendingConfirm({ kind: "disable" })}
                         disabled={busy || selectedArtifact.manuallyDisabled}
                       >
                         <CircleOff className="size-4" />
@@ -1048,6 +1114,15 @@ export function LearningReviewPage({ mode }: { mode: Mode }) {
           </div>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={pendingConfirm !== null}
+        destructive
+        busy={busy}
+        {...confirmCopy()}
+        onConfirm={() => void resolvePendingConfirm()}
+        onCancel={() => setPendingConfirm(null)}
+      />
     </div>
   );
 }
@@ -1096,7 +1171,7 @@ function ArtifactListItem({
       onClick={onClick}
       className={`w-full rounded-md border p-4 text-left transition ${
         active
-          ? "border-sky-400/35 bg-sky-400/10"
+          ? "border-accent/40 bg-accent/10"
           : "border-border bg-panel-inset hover:border-border hover:bg-background/50"
       }`}
     >

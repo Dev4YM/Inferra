@@ -74,6 +74,9 @@ export function useApiQuery<T>(path: string | null, options: QueryOptions<T> = {
     errorMessage: query.error ? errorMessage(query.error) : null,
     isLoading: query.isLoading,
     isRefreshing: query.isFetching && !query.isLoading && silentReloads === 0,
+    isFetching: query.isFetching,
+    /** Epoch ms of the last successful fetch (0 before the first success). */
+    dataUpdatedAt: query.dataUpdatedAt,
     reload,
     setData,
   };

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -17,6 +17,7 @@ import { Link, Route, Routes, useLocation } from "react-router-dom";
 import { Toaster } from "sonner";
 
 import { ApiError, type ConfigResponse } from "@/api";
+import { PageSkeleton } from "@/components/feedback/states";
 import { InferraRuntimeBanner } from "@/components/inferra/runtime-console";
 import { AppShell, type NavItem } from "@/components/layout/app-shell";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -26,17 +27,23 @@ import { formatModeLabel } from "@/lib/format";
 import { useApiQuery } from "@/lib/query";
 import { useInferraRuntime } from "@/lib/inferra-runtime";
 import { useTheme } from "@/lib/theme";
-import { AiInvestigatorPage } from "@/pages/AiInvestigatorPage";
-import { ControlPage } from "@/pages/ControlPage";
-import { EvidencePage } from "@/pages/EvidencePage";
-import { GraphPage } from "@/pages/GraphPage";
-import { IncidentDetailPage, IncidentsPage } from "@/pages/IncidentsPage";
-import { LearningReviewPage } from "@/pages/LearningReviewPage";
-import { OverviewPage } from "@/pages/OverviewPage";
-import { SettingsPage } from "@/pages/SettingsPage";
-import { TracePage } from "@/pages/TracePage";
-import { ServiceDetailPage, SystemsPage } from "@/pages/SystemsPage";
-import { WorkspaceAppPage, WorkspacePage } from "@/pages/WorkspacePage";
+
+// Route-level code-splitting: each page (and its heavy chart/graph deps) loads
+// on demand instead of shipping ~1.2MB of eager JS on first paint.
+const OverviewPage = lazy(() => import("@/pages/OverviewPage").then((m) => ({ default: m.OverviewPage })));
+const IncidentsPage = lazy(() => import("@/pages/IncidentsPage").then((m) => ({ default: m.IncidentsPage })));
+const IncidentDetailPage = lazy(() => import("@/pages/IncidentsPage").then((m) => ({ default: m.IncidentDetailPage })));
+const TracePage = lazy(() => import("@/pages/TracePage").then((m) => ({ default: m.TracePage })));
+const LearningReviewPage = lazy(() => import("@/pages/LearningReviewPage").then((m) => ({ default: m.LearningReviewPage })));
+const SystemsPage = lazy(() => import("@/pages/SystemsPage").then((m) => ({ default: m.SystemsPage })));
+const ServiceDetailPage = lazy(() => import("@/pages/SystemsPage").then((m) => ({ default: m.ServiceDetailPage })));
+const GraphPage = lazy(() => import("@/pages/GraphPage").then((m) => ({ default: m.GraphPage })));
+const EvidencePage = lazy(() => import("@/pages/EvidencePage").then((m) => ({ default: m.EvidencePage })));
+const AiInvestigatorPage = lazy(() => import("@/pages/AiInvestigatorPage").then((m) => ({ default: m.AiInvestigatorPage })));
+const WorkspacePage = lazy(() => import("@/pages/WorkspacePage").then((m) => ({ default: m.WorkspacePage })));
+const WorkspaceAppPage = lazy(() => import("@/pages/WorkspacePage").then((m) => ({ default: m.WorkspaceAppPage })));
+const ControlPage = lazy(() => import("@/pages/ControlPage").then((m) => ({ default: m.ControlPage })));
+const SettingsPage = lazy(() => import("@/pages/SettingsPage").then((m) => ({ default: m.SettingsPage })));
 
 const NAV_ITEMS: NavItem[] = [
   { to: "/", label: "Overview", icon: Home },
@@ -115,6 +122,7 @@ export default function App() {
             </div>
           </Alert>
         ) : null}
+        <Suspense fallback={<PageSkeleton withMetrics={!isGraphPage} />}>
         <Routes>
           <Route path="/" element={<OverviewPage mode={mode} />} />
           <Route path="/incidents" element={<IncidentsPage mode={mode} />} />
@@ -132,6 +140,7 @@ export default function App() {
           <Route path="/settings" element={<SettingsPage mode={mode} theme={theme} onThemeChange={setTheme} />} />
           <Route path="*" element={<NotFoundPage mode={mode} />} />
         </Routes>
+        </Suspense>
       </AppShell>
       <Toaster theme={theme} richColors position="top-right" />
     </>

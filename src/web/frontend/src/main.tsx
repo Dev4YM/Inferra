@@ -10,7 +10,9 @@ const queryClient = new QueryClient({
     queries: {
       staleTime: 20_000,
       gcTime: 5 * 60_000,
-      refetchOnWindowFocus: false,
+      // Refetch stale queries when the operator returns to the tab so the
+      // console never shows silently outdated runtime state.
+      refetchOnWindowFocus: true,
       retry: 1,
     },
   },

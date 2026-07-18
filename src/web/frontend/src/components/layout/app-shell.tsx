@@ -1,11 +1,13 @@
-import { Menu, Moon, Sun, X } from "lucide-react";
-import { type ComponentType, type ReactNode, useState } from "react";
-import { NavLink, useLocation } from "react-router-dom";
+import { Command, Menu, Moon, Sun, X } from "lucide-react";
+import { type ComponentType, type ReactNode, useEffect, useMemo, useState } from "react";
+import { NavLink, useLocation, useNavigate } from "react-router-dom";
+import { useQueryClient } from "@tanstack/react-query";
 
 import type { Mode } from "@/lib/experience";
 import type { InferraRuntimeSnapshot } from "@/lib/inferra-runtime";
 import type { Theme } from "@/lib/theme";
 import { cn } from "@/lib/utils";
+import { CommandPalette, type PaletteCommand } from "@/components/command-palette";
 import { InferraRuntimeRail } from "@/components/inferra/runtime-console";
 import { Button } from "@/components/ui/button";
 
@@ -37,8 +39,79 @@ export function AppShell({
   inferraRuntime?: InferraRuntimeSnapshot;
 }) {
   const [open, setOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const location = useLocation();
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const isGraphPage = location.pathname === "/graph";
+
+  // Always close the mobile drawer after any client-side navigation so it can
+  // never linger over content on mid-size viewports.
+  useEffect(() => {
+    setOpen(false);
+  }, [location.pathname, location.search]);
+
+  // Escape closes the drawer while it is open.
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open]);
+
+  // Global Ctrl/Cmd+K hotkey for the command palette.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setPaletteOpen((value) => !value);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const paletteCommands = useMemo<PaletteCommand[]>(() => {
+    const navCommands: PaletteCommand[] = [
+      ...navItems.map((item) => ({
+        id: `nav:${item.to}`,
+        label: item.label,
+        hint: item.to,
+        group: "Navigate",
+        keywords: `go open page ${item.label}`,
+        run: () => navigate(item.to),
+      })),
+      {
+        id: "nav:/workspace/apps",
+        label: "Workspace apps",
+        hint: "/workspace/apps",
+        group: "Navigate",
+        keywords: "go open page runtime apps",
+        run: () => navigate("/workspace/apps"),
+      },
+    ];
+    const actionCommands: PaletteCommand[] = [
+      {
+        id: "action:toggle-theme",
+        label: theme === "dark" ? "Switch to light theme" : "Switch to dark theme",
+        hint: "Theme",
+        group: "Actions",
+        keywords: "theme dark light appearance toggle",
+        run: () => onThemeChange(theme === "dark" ? "light" : "dark"),
+      },
+      {
+        id: "action:refresh",
+        label: "Refresh data",
+        hint: "Action",
+        group: "Actions",
+        keywords: "reload refetch update queries",
+        run: () => void queryClient.invalidateQueries(),
+      },
+    ];
+    return [...navCommands, ...actionCommands];
+  }, [navItems, navigate, onThemeChange, queryClient, theme]);
 
   const investigate = navItems.filter((item) => ["/", "/incidents", "/systems", "/graph", "/evidence"].includes(item.to));
   const tools = navItems.filter((item) => ["/ai", "/workspace", "/learning"].includes(item.to));
@@ -62,12 +135,21 @@ export function AppShell({
             variant="ghost"
             size="icon"
             type="button"
+            aria-label="Open command palette"
+            onClick={() => setPaletteOpen(true)}
+          >
+            <Command className="size-4" />
+          </Button>
+          <Button
+            variant="ghost"
+            size="icon"
+            type="button"
             aria-label={theme === "light" ? "Switch to dark theme" : "Switch to light theme"}
             onClick={() => onThemeChange(theme === "light" ? "dark" : "light")}
           >
             {theme === "light" ? <Moon className="size-4" /> : <Sun className="size-4" />}
           </Button>
-          <Button variant="ghost" size="icon" type="button" aria-label="Toggle navigation" onClick={() => setOpen((v) => !v)}>
+          <Button variant="ghost" size="icon" type="button" aria-label="Toggle navigation" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
             {open ? <X className="size-4" /> : <Menu className="size-4" />}
           </Button>
         </div>
@@ -126,6 +208,17 @@ export function AppShell({
 
         <div className="mt-auto space-y-3 border-t border-border p-3">
           {inferraRuntime ? <InferraRuntimeRail runtime={inferraRuntime} /> : null}
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            className="flex w-full items-center justify-between gap-2 rounded-sm border border-border bg-panel-inset px-2.5 py-1.5 text-xs text-sidebar-muted transition-colors hover:text-sidebar-foreground"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <Command className="size-3.5" />
+              Command palette
+            </span>
+            <kbd className="rounded-sm border border-border px-1.5 py-0.5 font-data text-[10px]">Ctrl K</kbd>
+          </button>
           <div>
             <p className="mb-1.5 px-1 text-[10px] font-semibold uppercase tracking-[0.18em] text-sidebar-muted">Experience</p>
             <div className="grid grid-cols-3 gap-1">
@@ -173,7 +266,12 @@ export function AppShell({
       </aside>
 
       {open ? (
-        <button type="button" aria-label="Close navigation overlay" className="fixed inset-0 z-30 bg-black/50 lg:hidden" onClick={() => setOpen(false)} />
+        <button
+          type="button"
+          aria-label="Close navigation overlay"
+          className="fixed inset-0 z-30 bg-black/60 lg:hidden"
+          onClick={() => setOpen(false)}
+        />
       ) : null}
 
       <main className="min-w-0 lg:h-screen lg:overflow-hidden">
@@ -181,6 +279,8 @@ export function AppShell({
           <div className={cn(isGraphPage ? "h-full" : "mx-auto max-w-[1480px] pb-8")}>{children}</div>
         </div>
       </main>
+
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} commands={paletteCommands} />
     </div>
   );
 }

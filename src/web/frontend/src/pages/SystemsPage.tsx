@@ -19,7 +19,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Badge } from "@/components/ui/badge";
 import { Td, Th, Table, TableWrap } from "@/components/ui/table";
 import { PageHeader } from "@/components/layout/page-header";
-import { EmptyState, ErrorState, LoadingState } from "@/components/feedback/states";
+import { EmptyState, ErrorState, LoadingState, MetricGridSkeleton, TableSkeleton } from "@/components/feedback/states";
+import { UpdatedIndicator } from "@/components/feedback/updated-indicator";
 import { InvestigationView } from "@/components/investigation/investigation-view";
 import {
   ApplicationInventoryRow,
@@ -46,10 +47,10 @@ import { summarizeCollectorFleet } from "@/lib/collectors";
 
 export function SystemsPage({ mode }: { mode: Mode }) {
   const runtime = useInferraRuntime();
-  const services = useApiQuery<{ services: ServiceRow[] }>("/api/services", { staleTime: 15_000 });
-  const overview = useApiQuery<OverviewResponse>("/api/overview", { staleTime: 15_000 });
+  const services = useApiQuery<{ services: ServiceRow[] }>("/api/services", { staleTime: 15_000, refetchInterval: 30_000 });
+  const overview = useApiQuery<OverviewResponse>("/api/overview", { staleTime: 15_000, refetchInterval: 30_000 });
   const workspace = useApiQuery<WorkspaceMapResponse>("/api/workspace/map", { staleTime: 60_000 });
-  const collectors = useApiQuery<{ collectors: CollectorRow[] }>("/api/collectors", { staleTime: 15_000 });
+  const collectors = useApiQuery<{ collectors: CollectorRow[] }>("/api/collectors", { staleTime: 15_000, refetchInterval: 30_000 });
 
   const loading = services.isLoading && !services.data;
   const error = services.errorMessage;
@@ -85,7 +86,8 @@ export function SystemsPage({ mode }: { mode: Mode }) {
     return (
       <div className="space-y-6">
         <PageHeader title="Systems" subtitle="Servers, applications, data stores, and platform runtimes." mode={mode} />
-        <LoadingState title="Loading runtime inventory" />
+        <MetricGridSkeleton />
+        <TableSkeleton rows={7} cols={4} />
       </div>
     );
   }
@@ -106,10 +108,13 @@ export function SystemsPage({ mode }: { mode: Mode }) {
         subtitle="Type-first runtime inventory — server, apps, data, and platform signals."
         mode={mode}
         actions={
-          <Button variant="outline" size="sm" onClick={refreshAll}>
-            <RefreshCcw className={`size-4 ${refreshing ? "animate-spin" : ""}`} />
-            Refresh
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <UpdatedIndicator updatedAt={services.dataUpdatedAt} isFetching={services.isFetching} />
+            <Button variant="outline" size="sm" onClick={refreshAll}>
+              <RefreshCcw className={`size-4 ${refreshing ? "animate-spin" : ""}`} />
+              Refresh
+            </Button>
+          </div>
         }
       />
 
