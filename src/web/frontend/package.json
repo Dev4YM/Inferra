@@ -16,7 +16,7 @@
     "@fontsource/source-sans-3": "^5.2.9",
     "@radix-ui/react-slot": "^1.2.4",
     "@tailwindcss/vite": "^4.2.4",
-    "@tanstack/react-query": "^5.100.10",
+    "@tanstack/react-query": "^5.101.4",
     "@tanstack/react-virtual": "^3.14.6",
     "@xyflow/react": "^12.10.2",
     "class-variance-authority": "^0.7.1",
